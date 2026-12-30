@@ -33,17 +33,3 @@ jobs:
         run: |
           python -m pip install requests pandas cryptography
           python -m unittest discover -s tests -v
-      - name: Preview a historical public candle without sending any alert
-        if: github.event_name == 'push' && github.event.before == 'b9922bd8829b5d3808e2106b6f9b8445bab038e8' && github.run_attempt == 1
-        continue-on-error: true
-        run: |
-          python - <<'PY'
-          from datetime import datetime, timezone
-          import alert_bot_daily as d
-          df=d.upbit_fetch("KRW-BTC", min_bars=122, now=datetime(2026,12,23,0,1,tzinfo=timezone.utc)).tail(122)
-          assert len(df)==122 and str(df.index[-1].date())=="2026-12-22"
-          rules=[dict(code="KRW-BTC", market="crypto", ma_unit="day", ma_period=p) for p in (20,60,120)]
-          messages,missing=d.collect_messages(rules, df)
-          assert len(messages)==1 and not missing
-          print("Preview lines:",d.telegram_payload("",messages[0])["text"].splitlines())
-          PY
