@@ -151,7 +151,7 @@
 <body>
 
 <h1>📋 워치리스트 관리</h1>
-<p class="subtitle">GitHub Actions 일봉 검사용 watchlist.json 편집</p>
+<p class="subtitle">GitHub Actions 일봉 · 시간봉 · 분봉 알림 관리</p>
 
 <!-- GitHub 설정 -->
 <div class="card">
@@ -200,12 +200,17 @@
     </div>
   </div>
 
-  <label>봉단위</label>
-  <select id="unit">
-    <option value="day">일봉</option>
+  <label for="unit">봉 단위</label>
+  <select id="unit" onchange="updateStrategyForm()">
+    <option value="5m">5분봉</option>
+    <option value="15m">15분봉</option>
+    <option value="30m">30분봉</option>
+    <option value="hour">시간봉</option>
+    <option value="day" selected>일봉</option>
     <option value="week">주봉</option>
     <option value="month">월봉</option>
   </select>
+  <p class="help" id="interval-help" hidden>마감된 봉을 5분 간격으로 확인합니다. 실행이 늦어질 수 있으며 첫 검사에서는 기준만 저장합니다. 국내주식은 이평선 계산에 필요한 봉이 쌓인 뒤 알림이 시작됩니다.</p>
 
   <label>신호 종류</label>
   <select id="strategy" onchange="updateStrategyForm()">
@@ -274,13 +279,14 @@
 
   <!-- 가격 도달 -->
   <div id="form-price" style="display:none">
+    <div class="help">목표 가격은 기존 일봉 검사 시점에 확인합니다.</div>
     <label>목표 가격</label>
     <input id="price-target" type="number" placeholder="예: 85000">
   </div>
 
   <!-- 디폴트 묶음 -->
   <div id="form-default" style="display:none">
-    <div class="help">일봉 5×20 크로스 + 일봉 MACD(12,26,9) 두 개 자동 추가.<br>봉단위 설정 무시됨 (항상 일봉).</div>
+    <div class="help">선택한 봉 단위로 5×20 크로스와 MACD(12, 26, 9)를 함께 등록합니다.</div>
   </div>
 
   <button onclick="addEntry()">+ 추가</button>
@@ -359,14 +365,20 @@ function getConfig() {
 
 function showStatus(elementId, msg, type) {
   const el = document.getElementById(elementId);
-  el.innerHTML = `<div class="status ${type}">${msg}</div>`;
+  const status = document.createElement("div");
+  status.className = "status " + type;
+  status.textContent = msg;
+  el.replaceChildren(status);
   if (type === "ok") {
-    setTimeout(() => { el.innerHTML = ""; }, 3000);
+    setTimeout(() => status.remove(), 3000);
   }
 }
 
 function updateStrategyForm() {
   const s = document.getElementById("strategy").value;
+  const unit = document.getElementById("unit");
+  unit.disabled = s.startsWith("price_");
+  document.getElementById("interval-help").hidden = unit.disabled || !["5m", "15m", "30m", "hour"].includes(unit.value);
   ["ma", "cross", "macd", "bb", "price", "default"].forEach(k => {
     const el = document.getElementById("form-" + k);
     if (el) el.style.display = "none";
@@ -389,7 +401,7 @@ function normalizeCode(code, market) {
 }
 
 const MARKET_BADGES = { kr: "🇰🇷", us: "🇺🇸", crypto: "₿" };
-const UNIT_LABELS = { day: "일봉", week: "주봉", month: "월봉", price: "가격" };
+const UNIT_LABELS = { "5m": "5분봉", "15m": "15분봉", "30m": "30분봉", hour: "시간봉", day: "일봉", week: "주봉", month: "월봉", price: "가격" };
 
 function formatEntry(e) {
   const market = e.market || "kr";
@@ -506,11 +518,11 @@ function renderWatchlist() {
 
   let html = "";
   Object.values(groups).forEach(g => {
-    const badge = MARKET_BADGES[g.market] || "";
+    const badge = escapeHtml(MARKET_BADGES[g.market] || "");
     html += `
       <div style="margin-top:12px">
         <div style="font-size:13px;font-weight:600;color:#c9d1d9;margin-bottom:6px">
-          <span class="badge ${g.market}">${badge}</span>
+          <span class="badge ${escapeHtml(g.market)}">${badge}</span>
           ${escapeHtml(g.name)} <span style="color:#8b949e;font-weight:normal">(${escapeHtml(g.code)})</span>
         </div>
     `;
@@ -553,6 +565,13 @@ async function addEntry() {
   const unit = document.getElementById("unit").value;
   const strategy = document.getElementById("strategy").value;
 
+  if (!strategy.startsWith("price_") && ["5m","15m","30m","hour"].includes(unit)) {
+    const valid = {kr: /^[0-9A-Z]{6}$/, us: /^[A-Z0-9][A-Z0-9.-]{0,14}$/, crypto: /^(KRW|BTC|USDT)-[A-Z0-9]{1,20}$/};
+    if (!valid[market].test(code)) {
+      showStatus("add-status", "마켓과 종목 코드를 확인하세요. 예) 005930, AAPL, KRW-BTC", "err");
+      return;
+    }
+  }
   // 기존 워치리스트 가져오기 (충돌 방지)
   showStatus("add-status", "GitHub에서 최신 watchlist 로드 중...", "info");
   try {
@@ -567,22 +586,22 @@ async function addEntry() {
   const baseEntry = { market, code, name };
 
   if (strategy === "ma") {
-    const period = parseInt(document.getElementById("ma-period").value);
+    const period = Number(document.getElementById("ma-period").value);
     if (!period || period < 2) { showStatus("add-status", "❌ 이평선 기간은 2 이상", "err"); return; }
     newEntries.push({ ...baseEntry, ma_unit: unit, ma_period: period });
   } else if (strategy === "cross") {
-    const s = parseInt(document.getElementById("cross-short").value);
-    const l = parseInt(document.getElementById("cross-long").value);
+    const s = Number(document.getElementById("cross-short").value);
+    const l = Number(document.getElementById("cross-long").value);
     if (!s || !l || s >= l) { showStatus("add-status", "❌ 단기 < 장기, 둘 다 2 이상", "err"); return; }
     newEntries.push({ ...baseEntry, ma_unit: unit, ma_period: s, ma_long_period: l });
   } else if (strategy === "macd") {
-    const f = parseInt(document.getElementById("macd-fast").value);
-    const sl = parseInt(document.getElementById("macd-slow").value);
-    const sg = parseInt(document.getElementById("macd-signal").value);
+    const f = Number(document.getElementById("macd-fast").value);
+    const sl = Number(document.getElementById("macd-slow").value);
+    const sg = Number(document.getElementById("macd-signal").value);
     newEntries.push({ ...baseEntry, ma_unit: unit, strategy: "macd",
                       macd_fast: f, macd_slow: sl, macd_signal: sg });
   } else if (strategy === "bb") {
-    const p = parseInt(document.getElementById("bb-period").value);
+    const p = Number(document.getElementById("bb-period").value);
     const std = parseFloat(document.getElementById("bb-std").value);
     newEntries.push({ ...baseEntry, ma_unit: unit, strategy: "bb",
                       bb_period: p, bb_std: std });
@@ -592,27 +611,45 @@ async function addEntry() {
     newEntries.push({ ...baseEntry, ma_unit: "price", price_target: target,
                       price_direction: strategy === "price_above" ? "above" : "below" });
   } else if (strategy === "default") {
-    newEntries.push({ ...baseEntry, ma_unit: "day", ma_period: 5, ma_long_period: 20 });
-    newEntries.push({ ...baseEntry, ma_unit: "day", strategy: "macd",
+    newEntries.push({ ...baseEntry, ma_unit: unit, ma_period: 5, ma_long_period: 20 });
+    newEntries.push({ ...baseEntry, ma_unit: unit, strategy: "macd",
                       macd_fast: 12, macd_slow: 26, macd_signal: 9 });
   }
 
-  // 중복 검사 + 추가
+  // 시간봉/분봉 입력값 검증 (서버 워커와 일치)
+  for (const e of newEntries) {
+    if (!["5m", "15m", "30m", "hour"].includes(e.ma_unit)) continue;
+    const periods = [e.ma_period, e.ma_long_period, e.macd_fast, e.macd_slow, e.macd_signal, e.bb_period].filter(v => v !== undefined);
+    if (periods.some(v => !Number.isInteger(v) || v < 2 || v > 500) ||
+        (e.strategy === "macd" && e.macd_fast >= e.macd_slow) ||
+        (e.strategy === "bb" && (!Number.isFinite(e.bb_std) || e.bb_std <= 0 || e.bb_std > 10))) {
+      showStatus("add-status", "❌ 분봉 기간 2~500, MACD Fast < Slow, BB 표준편차 0 초과 10 이하", "err"); return;
+    }
+  }
+
+  // GitHub에서 저장이 끝나기 전까지 화면의 목록은 변경하지 않는다.
+  const updated = _currentWatchlist.slice();
   const labels = [];
   for (const e of newEntries) {
-    const dup = _currentWatchlist.find(x => isSameEntry(x, e));
+    const dup = updated.find(x => isSameEntry(x, e));
     if (dup) {
       labels.push(`(중복) ${formatEntry(e)}`);
       continue;
     }
-    _currentWatchlist.push(e);
+    updated.push(e);
     labels.push(formatEntry(e));
   }
 
   // 저장
   showStatus("add-status", "GitHub에 저장 중...", "info");
   try {
-    await saveWatchlistFile(_currentWatchlist, `Add: ${name} (${code})`);
+    if (updated.length === _currentWatchlist.length) {
+      renderWatchlist();
+      showStatus("add-status", "이미 등록된 조건입니다.", "info");
+      return;
+    }
+    await saveWatchlistFile(updated, `Add: ${name} (${code})`);
+    _currentWatchlist = updated;
     showStatus("add-status", `✅ 추가 완료\n${labels.join(", ")}`, "ok");
     document.getElementById("code").value = "";
     document.getElementById("name").value = "";

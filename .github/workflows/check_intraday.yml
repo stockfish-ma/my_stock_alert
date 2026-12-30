@@ -1,0 +1,79 @@
+name: 시간봉 · 분봉 검사
+
+on:
+  schedule:
+    # Every five minutes, starting two minutes after the hour (UTC).
+    - cron: '2-57/5 * * * *'
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - '.github/workflows/check_intraday.yml'
+      - 'alert_bot_intraday.py'
+      - 'requirements-intraday.txt'
+      - 'tests/test_intraday.py'
+      - 'watchlist.json'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: intraday-alert-state
+  cancel-in-progress: false
+
+jobs:
+  check:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+
+      - name: Check watchlist and market hours
+        id: preflight
+        run: python3 alert_bot_intraday.py --preflight
+
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
+        if: steps.preflight.outputs.active == 'true' || github.event_name != 'schedule'
+        with:
+          python-version: '3.11'
+          cache: pip
+          cache-dependency-path: requirements-intraday.txt
+
+      - name: Install dependencies
+        if: steps.preflight.outputs.active == 'true' || github.event_name != 'schedule'
+        run: python -m pip install -r requirements-intraday.txt
+
+      - name: Test closed bars, market calendars and watchlist filtering
+        if: github.event_name != 'schedule'
+        run: |
+          python -c "import requests, yfinance, cryptography, exchange_calendars as xc; xc.get_calendar('XKRX'); xc.get_calendar('XNYS')"
+          python -m unittest discover -s tests -p test_intraday.py -v
+
+      - name: Restore checkpoint
+        if: steps.preflight.outputs.active == 'true'
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+        with:
+          path: .intraday_state/state.json
+          key: intraday-state-v1-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: |
+            intraday-state-v1-
+
+      - name: Check completed bars
+        if: steps.preflight.outputs.active == 'true'
+        env:
+          KIS_APPKEY: ${{ secrets.KIS_APPKEY }}
+          KIS_SECRETKEY: ${{ secrets.KIS_SECRETKEY }}
+          KIS_VIRTUAL: ${{ secrets.KIS_VIRTUAL }}
+          TELEGRAM_TOKEN: ${{ secrets.TELEGRAM_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+        run: python alert_bot_intraday.py
+
+      - name: Save checkpoint
+        if: always() && steps.preflight.outputs.active == 'true' && hashFiles('.intraday_state/state.json') != ''
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+        with:
+          path: .intraday_state/state.json
+          key: intraday-state-v1-${{ github.run_id }}-${{ github.run_attempt }}
