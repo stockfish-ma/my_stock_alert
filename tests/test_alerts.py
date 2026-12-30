@@ -10,7 +10,7 @@ except ModuleNotFoundError:
     sys.modules["requests"] = Mock()
 import alert_bot_daily as daily
 import alert_bot_intraday as intra
-from alert_rules import ma_event, trend
+from alert_rules import ma_event, trend, telegram_payload, money
 
 UTC = timezone.utc
 NOW = datetime(2026,12,30,0,17,tzinfo=UTC)
@@ -48,8 +48,8 @@ class Daily(unittest.TestCase):
                 self.assertTrue(prices.index.is_unique and prices.index.is_monotonic_increasing)
                 messages, missing = daily.collect_messages(rules, prices)
                 self.assertEqual((len(messages), missing), (1,0))
-                self.assertIn("이평선 120", messages[0])
-                self.assertIn("이평선 60", messages[0])
+                self.assertIn("120일선", messages[0])
+                self.assertIn("60일선", messages[0])
                 self.assertIn(signal, messages[0])
 
     def test_upbit_excludes_unfinished_day_and_retains_120_cross(self):
@@ -60,7 +60,7 @@ class Daily(unittest.TestCase):
             self.assertEqual(get.call_args.kwargs["params"]["to"],"2026-12-30T00:00:00Z")
             self.assertEqual(prices.index[-1],pd.Timestamp("2026-12-29 09:00"))
             self.assertEqual(len(prices),121)
-            self.assertIn("상향 돌파",ma_event(BASE,prices))
+            self.assertIn("상향 돌파",ma_event(BASE,prices).signal)
 
     def test_upbit_before_and_at_rollover(self):
         with patch.object(daily.requests, "get",return_value=Mock(json=lambda:[])) as get:
@@ -83,32 +83,32 @@ class Daily(unittest.TestCase):
         rules = [BASE, dict(BASE,ma_period=60)]
         messages, missing = daily.collect_messages(rules, frame([100]*98+[90,110]))
         self.assertEqual((len(messages), missing),(1,1))
-        self.assertIn("이평선 60",messages[0])
-        self.assertNotIn("이평선 120",messages[0])
+        self.assertIn("60일선",messages[0])
+        self.assertNotIn("120일선",messages[0])
 
     def test_confirmation(self):
         e = dict(BASE,confirm_bar=True)
         self.assertEqual(daily.required_bars([e]),122)
         self.assertIsNone(ma_event(e, frame([100]*120+[90,105])))
         self.assertIsNone(ma_event(e, frame([100]*119+[90,105,95])))
-        self.assertIn("다음 봉 확인",ma_event(e, frame([100]*119+[90,105,106])))
-        self.assertIn("하향 이탈",ma_event(e, frame([100]*119+[110,95,94])))
+        self.assertIn("다음 봉도",ma_event(e, frame([100]*119+[90,105,106])).explain())
+        self.assertIn("하향 이탈",ma_event(e, frame([100]*119+[110,95,94])).signal)
 
     def test_volume_uses_20_prior_bars_and_breakout_volume(self):
         prices = [100]*119+[90,105,106]
         e = dict(BASE,volume_only=True,confirm_bar=True)
-        self.assertIn("🔥",ma_event(e,frame(prices,[10]*120+[15,2])))
+        self.assertIn("🔥",ma_event(e,frame(prices,[10]*120+[15,2])).volume_text())
         self.assertIsNone(ma_event(e,frame(prices,[10]*120+[14,22])))
-        self.assertIn("상향 돌파",ma_event(BASE,frame(prices[:-1])))
+        self.assertIn("상향 돌파",ma_event(BASE,frame(prices[:-1])).signal)
 
     def test_near_cross_and_staying_inside(self):
         e = dict(BASE,near_pct=1)
         a = [100]*119+[95,99.5]
-        self.assertIn("근접",ma_event(e,frame(a)))
+        self.assertIn("근접",ma_event(e,frame(a)).signal)
         self.assertIsNone(ma_event(e,frame(a+[99.6])))
-        self.assertIn("상향 돌파",ma_event(e,frame(a+[100.2])))
+        self.assertIn("상향 돌파",ma_event(e,frame(a+[100.2])).signal)
         self.assertIsNone(ma_event(BASE,frame(a)))
-        self.assertIn("근접",ma_event(e,frame([100]*119+[104,100.5])))
+        self.assertIn("근접",ma_event(e,frame([100]*119+[104,100.5])).signal)
 
     def test_trend_and_optout(self):
         self.assertEqual(trend(pd.Series(range(120))),"정배열")
@@ -135,16 +135,18 @@ class Daily(unittest.TestCase):
         self.assertEqual(intra.evaluate_ma_group(rules,rows,state,now,send),1)
         self.assertEqual(intra.evaluate_ma_group(rules,rows,state,now,send),0)
         send.assert_called_once()
-        self.assertIn("이평선 120",send.call_args.args[0])
-        self.assertIn("이평선 60",send.call_args.args[0])
+        self.assertIn("120봉선",send.call_args.args[0])
+        self.assertIn("60봉선",send.call_args.args[0])
 
     def test_explanations(self):
         up = ma_event(BASE,frame([100]*119+[90,105]))
         down = ma_event(BASE,frame([100]*119+[105,90]))
-        self.assertIn("종가가 120일선 아래에서 위로 올라섰어요.",up)
-        self.assertIn("위에서 아래로",down)
-        self.assertIn("선에 닿았어요",ma_event(dict(BASE,ma_period=2),frame([105,90,90])))
-        self.assertIn("평균선",ma_event(dict(BASE,ma_unit="5m"),frame([100]*119+[90,105])))
+        self.assertEqual(up.distance(),"5.04% 위")
+        self.assertIn("5.04% 위",up.explain())
+        self.assertEqual(down.distance(),"9.96% 아래")
+        self.assertIn("9.96% 아래",down.explain())
+        self.assertIn("선에 닿았어요",ma_event(dict(BASE,ma_period=2),frame([105,90,90])).explain())
+        self.assertIn("120봉선",ma_event(dict(BASE,ma_unit="5m"),frame([100]*119+[90,105])).label("5m"))
         self.assertIn("시그널선 아래",daily.explain_signal("MACD 데드크로스"))
         self.assertIn("단기 이평선",daily.explain_signal("골든크로스"))
         self.assertIn("저가",daily.explain_signal("BB 하단 터치"))
@@ -157,7 +159,7 @@ class Daily(unittest.TestCase):
              patch.object(daily,"yf_fetch",return_value=good) as yf:
             df = daily.domestic_daily("005930","mock",121,today=today)
             self.assertIn("Yahoo",df.attrs["source"])
-            self.assertIn("상향 돌파",ma_event(BASE,df))
+            self.assertIn("상향 돌파",ma_event(BASE,df).signal)
             self.assertEqual(yf.call_args.args[0],"005930.KS")
             self.assertTrue(daily.domestic_daily("005930",None,121,today=today+timedelta(days=1)).empty)
 
@@ -166,6 +168,69 @@ class Daily(unittest.TestCase):
         with patch.object(daily,"kis_fetch_period",return_value=df), patch.object(daily,"yf_fetch") as yf:
             self.assertIs(daily.domestic_daily("000660","mock",121,today=df.index[-1].date()),df)
             yf.assert_not_called()
+
+    def test_telegram_compact_summary(self):
+        e = dict(code="KRW-BTC", market="crypto", ma_unit="day", ma_period=20)
+        messages,errors = daily.collect_messages([e],frame([100]*120+[99,101]))
+        self.assertFalse(errors)
+        lines = messages[0].splitlines()
+        self.assertEqual(lines[:3],["🟢 비트코인 · 20일선 상향 돌파","종가  101원","20일선  100원"])
+        self.assertIn("1.00% 위",lines[3])
+        self.assertIn("거래량 1.00배",lines[4])
+        self.assertIn("RSI",lines[5])
+        self.assertIn("KRW-BTC · 일봉 · 2026-12-29",lines[6])
+        self.assertEqual(len(lines),7)
+        html = telegram_payload("demo",messages[0])["text"]
+        self.assertTrue(html.startswith("<b>"+lines[0]+"</b>"))
+        self.assertIn("<blockquote>",html)
+        self.assertIn("종가  <b>101원</b>",html)
+
+    def test_merged_lines_not_repeated(self):
+        rules = [dict(BASE, ma_period=n) for n in (20,60,120)]
+        msgs, missing = daily.collect_messages(rules,frame([100]*120+[95,105]))
+        self.assertEqual((len(msgs), missing), (1,0))
+        self.assertIn("이평선 3개 상향 돌파",msgs[0])
+        for part in ("\n20일선","\n60일선","\n120일선","종가  ","거래량","RSI","💡"):
+            self.assertEqual(msgs[0].count(part),1)
+        self.assertEqual(msgs[0].count("5.00% 위"),3)
+
+    def test_telegram_html_preserves_watchlist_text(self):
+        e = dict(BASE,name="A&B <i>name</i>\\nline")
+        msgs,_ = daily.collect_messages([e],frame([100]*119+[99,101]))
+        payload=telegram_payload("demo",msgs[0])
+        self.assertIn("A&amp;B &lt;i&gt;name&lt;/i&gt;",payload["text"])
+        self.assertEqual(payload["parse_mode"],"HTML")
+        self.assertEqual(money(dict(BASE,market="us"),156.7),"$156.70")
+        self.assertEqual(money(dict(BASE,market="crypto",code="BTC-ETH"),0.0541),"0.0541 BTC")
+
+    def test_other_signals(self):
+        prices=frame([100]*120+[95,110])
+        for opts,signal in [
+            (dict(ma_unit="price",price_target=100),"상향 도달"),
+            (dict(ma_period=2,ma_long_period=5),"골든크로스"),
+            (dict(strategy="macd"),"MACD 골든크로스"),
+            (dict(strategy="bb"),"BB 상단 터치")
+        ]:
+            msgs,_ = daily.collect_messages([dict(BASE,**opts)],prices)
+            self.assertIn(signal,msgs[0].splitlines()[0])
+            self.assertIn("💡",msgs[0])
+        msg = intra.format_message(dict(BASE,ma_unit="hour"),"macd",(12,26,9),
+                                   dict(signal="🟡 MACD 골든크로스",end=NOW.timestamp(),close=105,detail="MACD"))
+        self.assertIn("시간봉 MACD 골든크로스",msg)
+        self.assertIn("KST",msg)
+
+    @patch.object(daily.time,"sleep")
+    def test_senders_share_safe_markup(self,sleep):
+        with patch.object(daily,"TELEGRAM_TOKEN","dummy"),patch.object(daily,"TELEGRAM_CHAT_ID","42"), \
+             patch.object(daily.requests,"post",return_value=Mock(ok=True)) as post, \
+             patch.dict("os.environ",{"TELEGRAM_TOKEN":"dummy","TELEGRAM_CHAT_ID":"42"}):
+            bot=intra.MarketData.__new__(intra.MarketData)
+            bot.request=Mock(return_value={"ok":True})
+            msg="A & B\n종가  101원\n💡 설명"
+            self.assertTrue(daily.send_telegram(msg))
+            self.assertTrue(bot.send(msg))
+            self.assertEqual(post.call_args.kwargs["data"],bot.request.call_args.kwargs["json"])
+            self.assertIn("&amp;",post.call_args.kwargs["data"]["text"])
 
 if __name__ == "__main__":
     unittest.main()

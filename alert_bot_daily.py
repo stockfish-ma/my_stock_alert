@@ -20,7 +20,7 @@ import time
 import requests
 import pandas as pd
 from datetime import datetime, timedelta, timezone
-from alert_rules import minimum_bars, ma_event, trend, ma_messages, explain_signal
+from alert_rules import minimum_bars, ma_event, trend, ma_messages, explain_signal, telegram_payload, caption, symbol, money
 from pathlib import Path
 
 # ==================== 설정 ====================
@@ -68,7 +68,7 @@ def send_telegram(message, retries=2):
         try:
             r = requests.post(
                 url,
-                data={"chat_id": TELEGRAM_CHAT_ID, "text": message},
+                data=telegram_payload(TELEGRAM_CHAT_ID, message),
                 timeout=20,
             )
             if r.ok:
@@ -280,20 +280,19 @@ def calc_52w_position(df):
 
 
 def build_extras_text(df, include_volume=True):
-    """RSI/거래량배수/52주 위치 정보 텍스트 생성. 모두 없으면 빈 문자열."""
     parts = []
+    volume = calc_volume_ratio(df, 20) if include_volume else None
+    if volume is not None:
+        parts.append(f"거래량 {volume:.2f}배")
     rsi = calc_rsi(df, 14)
     if rsi is not None:
-        parts.append(f"  • RSI(14): {rsi:.1f}")
-    volr = calc_volume_ratio(df, 20)
-    if include_volume and volr is not None:
-        parts.append(f"  • 거래량 배수: {volr:.2f}x")
+        parts.append(f"RSI(14) {rsi:.1f}")
     pos = calc_52w_position(df)
     if pos is not None:
-        parts.append(f"  • 최근 {min(250, len(df))}봉 위치: {pos:.1f}%")
-    if not parts:
-        return ""
-    return "\n\n📊 부가 정보:\n" + "\n".join(parts)
+        parts.append(f"{min(250, len(df))}봉 내 위치 {pos:.0f}%")
+    if include_volume and volume is not None and len(parts) > 1:
+        return parts[0] + "\n" + "  ·  ".join(parts[1:])
+    return "  ·  ".join(parts)
 
 
 def calc_macd(df, fast=12, slow=26, signal=9):
@@ -416,20 +415,6 @@ def check_price_target(df, target, direction):
 
 # ==================== 알림 메시지 포매팅 ====================
 
-def format_price(market, price):
-    if price is None:
-        return "-"
-    if market == MARKET_KR:
-        return f"{int(price):,}원"
-    if market == MARKET_CRYPTO:
-        if price >= 1000:
-            return f"{int(price):,}원"
-        return f"{price:,.4f}원"
-    if market == MARKET_US:
-        return f"${price:,.2f}"
-    return str(price)
-
-
 def domestic_daily(code, token, min_bars, today=None):
     """Prefer KIS. On failure use a complete Yahoo series, never splice prices."""
     today = today or datetime.now(timezone(timedelta(hours=9))).date()
@@ -471,79 +456,53 @@ def fetch_data(market, code, unit, token=None, min_bars=121):
 
 def check_entry(entry, df, market, code, name):
     """워치리스트 엔트리 1개 검사."""
-    badge = MARKET_BADGES.get(market, "")
     unit = entry.get("ma_unit", UNIT_DAY)
-    unit_label = UNIT_LABELS.get(unit, unit)
+    unit_label = UNIT_LABELS.get(unit, "일봉")
     strategy = entry.get("strategy")
-
-    # 가격 알림
     if unit == "price":
         target = entry.get("price_target")
-        direction = entry.get("price_direction", "above")
         if target is None:
             return None
-        sig, info = check_price_target(df, target, direction)
-        if not sig:
-            return None
-        return (f"{sig} {badge}\n💡 {explain_signal(sig)}\n\n"
-                f"종목: {name} ({code})\n"
-                f"현재가: {format_price(market, info['close'])}\n"
-                f"목표가: {format_price(market, info['target'])}"
-                f"{build_extras_text(df)}")
-
-    # MACD
-    if strategy == "macd":
-        f = entry.get("macd_fast", 12)
-        s = entry.get("macd_slow", 26)
-        sg = entry.get("macd_signal", 9)
+        sig, info = check_price_target(df, target, entry.get("price_direction", "above"))
+        detail = f"목표가  {money(entry, target)}"
+    elif strategy == "macd":
+        f, s, sg = (entry.get("macd_fast", 12), entry.get("macd_slow", 26), entry.get("macd_signal", 9))
         sig, info = check_macd_cross(df, f, s, sg)
         if not sig:
             return None
-        return (f"{sig} {badge}\n💡 {explain_signal(sig)}\n\n"
-                f"종목: {name} ({code})\n"
-                f"봉단위: {unit_label}\n"
-                f"MACD({f},{s},{sg})\n"
-                f"종가: {format_price(market, info['close'])}\n"
-                f"MACD: {info['macd']:.2f}\n"
-                f"시그널: {info['signal']:.2f}\n"
-                f"히스토그램: {info['hist']:.2f}"
-                f"{build_extras_text(df)}")
-
-    # BB
-    if strategy == "bb":
-        p = entry.get("bb_period", 20)
-        std = entry.get("bb_std", 2.0)
+        detail = (f"MACD({f},{s},{sg})  {info['macd']:.4g}\n"
+                  f"시그널 {info['signal']:.4g}  ·  히스토그램 {info['hist']:.4g}")
+    elif strategy == "bb":
+        p, std = entry.get("bb_period", 20), entry.get("bb_std", 2)
         sig, info = check_bollinger(df, p, std)
         if not sig:
             return None
-        return (f"{sig} {badge}\n💡 {explain_signal(sig)}\n\n"
-                f"종목: {name} ({code})\n"
-                f"봉단위: {unit_label}\n"
-                f"BB({p}, {std})\n"
-                f"종가: {format_price(market, info['close'])}\n"
-                f"상단: {format_price(market, info['upper'])}\n"
-                f"하단: {format_price(market, info['lower'])}"
-                f"{build_extras_text(df)}")
-
-    # 이평선 / 크로스
-    short_p = entry.get("ma_period")
-    long_p = entry.get("ma_long_period")
-    if short_p is None:
-        return None
-    if long_p is None:
-        return ma_event(entry, df)
-    # 크로스
-    sig, info = check_cross(df, short_p, long_p)
+        detail = f"BB({p}, {std})  {money(entry, info['lower'])} ~ {money(entry, info['upper'])}"
+    else:
+        short_p = entry.get("ma_period")
+        long_p = entry.get("ma_long_period")
+        if short_p is None:
+            return None
+        if long_p is None:
+            return ma_event(entry, df)
+        sig, info = check_cross(df, short_p, long_p)
+        if not sig:
+            return None
+        detail = (f"단기({short_p})  {money(entry, info['short_ma'])}\n"
+                  f"장기({long_p})  {money(entry, info['long_ma'])}")
     if not sig:
         return None
-    return (f"{sig} {badge}\n💡 {explain_signal(sig)}\n\n"
-            f"종목: {name} ({code})\n"
-            f"봉단위: {unit_label}\n"
-            f"{short_p}×{long_p} 크로스\n"
-            f"종가: {format_price(market, info['close'])}\n"
-            f"단기({short_p}): {format_price(market, info['short_ma'])}\n"
-            f"장기({long_p}): {format_price(market, info['long_ma'])}"
-            f"{build_extras_text(df)}")
+    icon, label = sig.split(" ", 1)
+    return "\n".join(filter(None, [
+        f"{icon} {symbol(entry)} · {label}",
+        f"종가  {money(entry, info['close'])}", detail,
+        "💡 " + explain_signal(sig), build_extras_text(df),
+        caption(entry, unit_label, frame_date(df))
+    ]))
+
+
+def frame_date(frame):
+    return frame.index[-1].strftime("%Y-%m-%d")
 
 
 # ==================== 메인 ====================
@@ -662,12 +621,8 @@ def collect_messages(rules, frame):
         elif msg not in messages:
             messages.append(msg)
     if events:
-        name = first.get("name") or code
-        symbol = name if name == code else f"{name} ({code})"
-        price = format_price(market, frame["close"].iloc[-1])
-        title = (f"{MARKET_BADGES[market]} {symbol} · {UNIT_LABELS[unit]} "
-                 f"{frame.index[-1]:%Y-%m-%d}\n종가 {price}\n")
-        messages.extend(ma_messages(events, title, build_extras_text(frame, include_volume=False)))
+        messages.extend(ma_messages(events, UNIT_LABELS[unit], frame_date(frame),
+                                    build_extras_text(frame, include_volume=False)))
     return messages, insufficient
 
 

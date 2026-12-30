@@ -7,7 +7,7 @@ The existing daily/news workflows remain untouched.
 from __future__ import annotations
 
 import argparse
-from alert_rules import minimum_bars, ma_event, trend, ma_messages, explain_signal
+from alert_rules import minimum_bars, ma_event, trend, ma_messages, explain_signal, telegram_payload, caption, symbol, money
 import base64
 from collections import defaultdict
 from datetime import datetime, timedelta, timezone
@@ -273,15 +273,14 @@ def signals(rows, strategy, params):
 
 def format_message(e, strategy, params, row):
     t = datetime.fromtimestamp(int(row["end"]), UTC).astimezone(KST)
-    symbol = {"kr": "🇰🇷", "us": "🇺🇸", "crypto": "₿"}.get(e.get("market", "kr"), "")
-    label = {"ma": f"이평선 {params[0]}", "cross": f"{params[0]}×{params[-1]}",
-             "macd": "MACD", "bb": "볼린저밴드"}[strategy]
-    price = price_text(row["close"])
-    return (f"{row['signal']} {symbol}\n💡 {explain_signal(row['signal'])}\n\n"
-            f"종목: {e.get('name') or e['code']} ({e['code']})\n"
-            f"봉단위: {LABELS[e['ma_unit']]} {label}\n"
-            f"마감시각: {t:%Y-%m-%d %H:%M} KST\n"
-            f"종가: {price}\n{row['detail']}")
+    icon, signal = row["signal"].split(" ", 1)
+    unit = LABELS[e["ma_unit"]]
+    label = {"cross": f"{params[0]}×{params[-1]}", "macd": "MACD", "bb": "BB", "ma": "이평선"}[strategy]
+    return "\n".join([f"{icon} {symbol(e)} · {unit} {signal}",
+                       f"종가  {money(e, row['close'])}",
+                       f"{label}  {row['detail']}" if strategy == "cross" else row["detail"],
+                       "💡 " + explain_signal(row["signal"]),
+                       caption(e, unit, f"{t:%Y-%m-%d %H:%M} KST")])
 
 
 def evaluate_ma_group(entries, rows, state, now, send):
@@ -324,12 +323,7 @@ def evaluate_ma_group(entries, rows, state, now, send):
         if events:
             e = events[0][0]
             stamp = datetime.fromtimestamp(end, KST)
-            code = e["code"]
-            name = e.get("name") or code
-            symbol = name if name == code else f"{name} ({code})"
-            title = (f"{symbol} · {LABELS[e['ma_unit']]} · {stamp:%Y-%m-%d %H:%M} KST\n"
-                     f"종가 {price_text(row[4])}\n")
-            for message in ma_messages(events, title):
+            for message in ma_messages(events, LABELS[e["ma_unit"]], f"{stamp:%Y-%m-%d %H:%M} KST"):
                 if not send(message):
                     raise RuntimeError("Telegram sending failed (retry next run)")
                 count += 1
@@ -563,7 +557,7 @@ class MarketData:
             raise APIError("Telegram secrets missing")
         try:
             r = self.request("POST", f"https://api.telegram.org/bot{token}/sendMessage",
-                             json={"chat_id": chat, "text": message})
+                             json=telegram_payload(chat, message))
             if not r.get("ok"):
                 return False
             time.sleep(0.35)

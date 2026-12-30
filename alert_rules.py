@@ -1,5 +1,7 @@
 """Shared closing-bar MA rules. No market, network or clock dependencies."""
 from math import isfinite
+from dataclasses import dataclass
+from html import escape
 
 VOLUME_PERIOD = 20
 TREND_PERIODS = (20, 60, 120)
@@ -80,21 +82,8 @@ def ma_event(e, frame):
             side = 1
         elif prev > 0 >= now:
             side = -1
-    label = {"day": f"{p}일선", "week": f"{p}주선", "month": f"{p}개월선"}.get(
-        e.get("ma_unit"), f"{p}개 봉의 평균선")
     if side and (not confirm or delta.iloc[-1] * side >= 0):
-        signal = "🟢 상향 돌파" if side > 0 else "🔴 하향 이탈"
-        if confirm:
-            signal += " · 다음 봉 확인"
-            explanation = f"돌파 후 다음 봉도 {label} 이상으로 마감했어요." if side > 0 else (
-                f"이탈 후 다음 봉도 {label} 이하로 마감했어요.")
-        else:
-            if delta.iloc[-1] == 0:
-                start = "아래" if side > 0 else "위"
-                explanation = f"직전 종가는 {label} {start}였고, 이번 종가는 선에 닿았어요."
-            else:
-                move = "아래에서 위로 올라섰어요." if side > 0 else "위에서 아래로 내려갔어요."
-                explanation = f"종가가 {label} {move}"
+        signal = "상향 돌파" if side > 0 else "하향 이탈"
     else:
         near = float(e.get("near_pct", 0))
         if not 0 < near <= 10 or min(ma.iloc[-2], ma.iloc[-1]) <= 0:
@@ -104,36 +93,151 @@ def ma_event(e, frame):
         if not (before * after > 0 and abs(before) > near / 100 >= abs(after)):
             return None
         i = latest
-        signal = f"🔔 근접 ({after:+.2%})"
-        direction = "아래" if after < 0 else "위"
-        explanation = f"종가가 {label} {direction}에서 {near:g}% 이내로 가까워졌어요."
+        signal = "근접"
     ratio = volume_ratio(frame["volume"], i)
     if e.get("volume_only") and (ratio is None or ratio < 1.5):
         return None
-    tag = "돌파·이탈 봉 거래량" if i != latest else "거래량"
-    volume = f"{tag} {ratio:.2f}배" if ratio is not None else "거래량 비교 불가"
-    if ratio is not None and ratio >= 1.5:
-        volume = "🔥 " + volume
-    return f"{signal} · 이평선 {p} ({number(ma.iloc[-1])}) · {volume}\n💡 {explanation}"
+    return MAEvent(p, signal, float(ma.iloc[-1]), float(close.iloc[-1]), ratio, i != latest)
 
 
-def ma_messages(events, title, footer=""):
-    """One asset, unit and closing time per call. Keep separately requested messages apart."""
+@dataclass(frozen=True)
+class MAEvent:
+    period: int
+    signal: str
+    average: float
+    close: float
+    volume: float | None
+    confirmed: bool
+
+    @property
+    def icon(self):
+        return {"상향 돌파": "🟢", "하향 이탈": "🔴", "근접": "🔔"}[self.signal]
+
+    def label(self, unit):
+        suffix = {"day": "일선", "week": "주선", "month": "개월선"}.get(unit, "봉선")
+        return f"{self.period}{suffix}"
+
+    def distance(self):
+        if self.average <= 0:
+            return ""
+        if self.close == self.average:
+            return "선과 일치"
+        pct = abs(self.close / self.average - 1) * 100
+        value = f"{pct:.2f}%" if pct >= 0.005 else "0.01% 미만"
+        return f"{value} {'위' if self.close > self.average else '아래'}"
+
+    def explain(self):
+        if self.close == self.average:
+            return "다음 봉도 이평선에 닿아 마감했어요." if self.confirmed else "종가가 이평선에 닿았어요."
+        gap = self.distance()
+        if not gap:
+            return "이평선과의 거리 계산 불가"
+        if self.signal == "근접":
+            return f"종가가 이평선 {gap}까지 가까워졌어요."
+        if self.confirmed:
+            return f"다음 봉도 이평선 {gap}에서 마감했어요."
+        if self.signal == "상향 돌파":
+            return f"이평선을 넘어 {gap}에서 마감했어요."
+        return f"이평선을 밑돌아 {gap}에서 마감했어요."
+
+    def volume_text(self):
+        if self.volume is None:
+            return ""
+        tag = "신호 봉 거래량" if self.confirmed else "거래량"
+        heat = "🔥 " if self.volume >= 1.5 else ""
+        return f"{heat}{tag} {self.volume:.2f}배"
+
+
+def money(entry, value):
+    market = entry.get("market", "kr")
+    code = str(entry["code"])
+    if market == "us":
+        return f"${value:,.2f}" if abs(value) >= 1 else "$" + number(value)
+    if market == "crypto" and not code.startswith("KRW-"):
+        return f"{number(value)} {code.split('-')[0]}"
+    if abs(value) >= 1000:
+        return f"{value:,.0f}원"
+    if abs(value) >= 1:
+        return f"{value:,.2f}".rstrip("0").rstrip(".") + "원"
+    return number(value) + "원"
+
+
+def symbol(entry):
+    code = str(entry["code"])
+    name = entry.get("name") or code
+    if name == code:
+        name = {"KRW-BTC":"비트코인", "005930":"삼성전자", "000660":"SK하이닉스",
+                "NVDA":"엔비디아", "GOOGL":"알파벳", "TSM":"TSMC"}.get(code, code)
+    return " ".join(str(name).split())[:24]
+
+
+def telegram_payload(chat, text):
+    """Keep watchlist strings as plain text. Only our own markup reaches Telegram."""
+    lines = escape(text, quote=False).splitlines()
+    if lines:
+        lines[0] = f"<b>{lines[0]}</b>"
+    for i, line in enumerate(lines[1:], 1):
+        if line.startswith("종가  "):
+            lines[i] = f"종가  <b>{line[4:]}</b>"
+        elif line.startswith("💡 "):
+            lines[i] = f"<blockquote>{line[2:]}</blockquote>"
+    return {"chat_id": chat, "text": "\n".join(lines), "parse_mode": "HTML"}
+
+
+def caption(entry, unit_label, stamp):
+    code = str(entry["code"])
+    return " · ".join(([code] if symbol(entry) != code else []) + [unit_label, stamp])
+
+
+def ma_messages(events, unit_label, stamp, extras=""):
+    """Group the signals for one asset and closed candle without repeating shared metrics."""
     groups = {}
-    for idx, (entry, line, alignment) in enumerate(events):
+    for idx, (entry, event, alignment) in enumerate(events):
         key = (None if entry.get("merge_ma", True) else idx, entry.get("show_trend", True))
-        lines = groups.setdefault(key, ([], alignment))[0]
-        if line not in lines:
-            lines.append(line)
-    for (_, show), (lines, alignment) in groups.items():
-        order = {"정배열": "20선 > 60선 > 120선", "역배열": "20선 < 60선 < 120선",
-                 "혼조": "세 이평선의 순서가 섞여 있어요", "이력 부족": "120개 봉 미만"}
-        tail = (f"\n{alignment} · {order[alignment]}" if show else "") + footer
-        parts = []
-        for line in lines:
-            if parts and len(title + "\n".join(parts + [line]) + tail) > 3700:
-                yield title + "\n".join(parts) + tail
-                parts = []
-            parts.append(line)
-        if parts:
-            yield title + "\n".join(parts) + tail
+        group = groups.setdefault(key, (entry, alignment, []))[2]
+        if event not in group:
+            group.append(event)
+
+    for (_, show), (entry, alignment, group) in groups.items():
+        # Bound even multi-rule alerts well below Telegram's message length limit.
+        for start in range(0, len(group), 12):
+            batch = group[start:start+12]
+            first = batch[0]
+            unit = entry["ma_unit"]
+            same = len({item.signal for item in batch}) == 1
+            if len(batch) == 1:
+                title = f"{first.icon} {symbol(entry)} · {first.label(unit)} {first.signal}"
+            elif same:
+                title = f"{first.icon} {symbol(entry)} · 이평선 {len(batch)}개 {first.signal}"
+            else:
+                title = f"📊 {symbol(entry)} · 이평선 신호 {len(batch)}개"
+            if unit not in ("day", "week", "month"):
+                title = title.replace(" · ", f" · {unit_label} ", 1)
+            lines = [title, f"종가  {money(entry, first.close)}"]
+            for event in batch:
+                line = f"{event.label(unit)}  {money(entry, event.average)}"
+                if len(batch) > 1:
+                    if not same:
+                        line = f"{event.icon} {line} · {event.signal}"
+                    line += f" · {event.distance()}"
+                    if event.confirmed:
+                        line += " (확인)"
+                lines.append(line)
+            if len(batch) == 1:
+                lines.append("💡 " + first.explain())
+            else:
+                if all(e.close > e.average for e in batch):
+                    lines.append("💡 종가가 모든 기준선 위에 있어요.")
+                elif all(e.close < e.average for e in batch):
+                    lines.append("💡 종가가 모든 기준선 아래에 있어요.")
+                else:
+                    lines.append("💡 각 수치는 종가와 이평선의 차이예요.")
+            stats = list(dict.fromkeys(item.volume_text() for item in batch if item.volume_text()))
+            if show and alignment != "이력 부족":
+                stats.append(alignment)
+            if stats:
+                lines.append("  ·  ".join(stats))
+            if extras:
+                lines.append(extras)
+            lines.append(caption(entry, unit_label, stamp))
+            yield "\n".join(lines)
