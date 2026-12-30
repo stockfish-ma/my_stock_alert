@@ -22,7 +22,7 @@ import pandas as pd
 from datetime import datetime, timedelta, timezone
 from alert_rules import (
     minimum_bars, ma_event, trend, ma_messages, explain_signal, telegram_payload,
-    caption, symbol, money, indicator_context, calc_rsi,
+    caption, symbol, money, indicator_context, TREND_HISTORY,
 )
 from pathlib import Path
 
@@ -139,7 +139,10 @@ def kis_fetch_period(token, code, period="D", min_bars=121):
                 pass
             time.sleep(1 + retry)
         else:
-            raise RuntimeError("KIS 시세 조회 실패")
+            if not rows:
+                raise RuntimeError("KIS 시세 조회 실패")
+            log(f"{code} 이전 이력 추가 조회 실패 · 확보된 {len(rows)}개 봉으로 검사")
+            break
 
         dates = []
         for it in data.get("output2") or []:
@@ -217,11 +220,17 @@ def upbit_fetch(market_code, period_unit="day", min_bars=121, now=None):
     for _ in range((min_bars + 199) // 200 + 2):
         params = {"market": market_code, "count": min(200, min_bars - len(rows) + 1),
                   "to": cursor.strftime("%Y-%m-%dT%H:%M:%SZ")}
-        r = requests.get(f"{UPBIT_DOMAIN}/candles/{period}", params=params, timeout=12)
-        r.raise_for_status()
-        items = r.json()
-        if not isinstance(items, list):
-            raise ValueError("Upbit data")
+        try:
+            r = requests.get(f"{UPBIT_DOMAIN}/candles/{period}", params=params, timeout=12)
+            r.raise_for_status()
+            items = r.json()
+            if not isinstance(items, list):
+                raise ValueError("Upbit data")
+        except (requests.RequestException, ValueError):
+            if not rows:
+                raise
+            log(f"{market_code} 이전 이력 추가 조회 실패 · 확보된 {len(rows)}개 봉으로 검사")
+            break
         previous = cursor
         for it in items:
             dt = datetime.fromisoformat(it["candle_date_time_utc"]).replace(tzinfo=timezone.utc)
@@ -271,9 +280,6 @@ def build_extras_text(df, include_volume=True):
     volume = calc_volume_ratio(df, 20) if include_volume else None
     if volume is not None:
         parts.append(f"거래량 {volume:.2f}배")
-    rsi = calc_rsi(df, 14)
-    if rsi is not None:
-        parts.append(f"RSI(14) {rsi:.1f}")
     pos = calc_52w_position(df)
     if pos is not None:
         parts.append(f"{min(250, len(df))}봉 내 위치 {pos:.0f}%")
@@ -480,17 +486,9 @@ def check_entry(entry, df, market, code, name):
     if not sig:
         return None
     icon, label = sig.split(" ", 1)
-    if unit == "price":
-        gap = info["close"] - info["target"]
-    elif strategy == "macd":
-        gap = info["hist"]
-    elif strategy == "bb":
-        gap = 0.0
-    else:
-        gap = info["short_ma"] - info["long_ma"]
-    score, summary = indicator_context(sig, df, gap)
+    panel, summary = indicator_context(sig, df, unit)
     return "\n".join(filter(None, [
-        f"{icon} {symbol(entry)} · {label}", score,
+        f"{icon} {symbol(entry)} · {label}", panel,
         f"종가  {money(entry, info['close'])}", detail,
         "💡 " + explain_signal(sig), build_extras_text(df),
         "📌 " + summary,
@@ -594,7 +592,7 @@ def main():
 
 def required_bars(rules):
     # Keep enough bars to show trend, even on short moving averages.
-    return max(120, *(minimum_bars(e) for e in rules))
+    return max(TREND_HISTORY, *(minimum_bars(e) for e in rules))
 
 
 def collect_messages(rules, frame):

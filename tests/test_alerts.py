@@ -10,7 +10,10 @@ except ModuleNotFoundError:
     sys.modules["requests"] = Mock()
 import alert_bot_daily as daily
 import alert_bot_intraday as intra
-from alert_rules import ma_event, trend, telegram_payload, money, context_summary, ma_context, MAEvent, signal_scores, score_line, prior_range, alignment_parts, averages, order_text, score_parts
+from alert_rules import ma_event, trend, telegram_payload, money, context_summary, ma_context, MAEvent, signal_scores, prior_range, alignment_parts, averages, order_text, score_parts
+
+from alert_rules import (trend_panel, trend_raw, trend_ranks, trend_label, heat_line,
+                         volume_ratio, calc_rsi, TREND_HISTORY)
 
 UTC = timezone.utc
 NOW = datetime(2026,12,30,0,17,tzinfo=UTC)
@@ -43,8 +46,8 @@ class Daily(unittest.TestCase):
             with patch.object(daily.requests, "get", side_effect=api) as get:
                 rules = [dict(BASE, code=code, ma_period=p) for p in (60,120)]
                 prices = daily.fetch_data("kr",code,"day","mock",daily.required_bars(rules))
-                self.assertEqual(get.call_count,2)
-                self.assertEqual(len(prices),200)
+                self.assertEqual(get.call_count,4)
+                self.assertEqual(len(prices),400)
                 self.assertTrue(prices.index.is_unique and prices.index.is_monotonic_increasing)
                 messages, missing = daily.collect_messages(rules, prices)
                 self.assertEqual((len(messages), missing), (1,0))
@@ -88,7 +91,8 @@ class Daily(unittest.TestCase):
 
     def test_confirmation(self):
         e = dict(BASE,confirm_bar=True)
-        self.assertEqual(daily.required_bars([e]),122)
+        self.assertEqual(daily.required_bars([e]),377)
+        self.assertEqual(daily.minimum_bars(e),122)
         self.assertIsNone(ma_event(e, frame([100]*120+[90,105])))
         self.assertIsNone(ma_event(e, frame([100]*119+[90,105,95])))
         self.assertIn("다음 봉도",ma_event(e, frame([100]*119+[90,105,106])).explain())
@@ -175,18 +179,19 @@ class Daily(unittest.TestCase):
         messages,errors = daily.collect_messages([e],frame([100]*120+[99,101]))
         self.assertFalse(errors)
         lines = messages[0].splitlines()
-        self.assertEqual(lines.pop(1),"🟢 매수 38.1점  │  🔴 매도 0.0점")
+        self.assertIn("이력 부족",lines.pop(1))
+        self.assertIn("RSI(14)",lines.pop(1))
         self.assertEqual(lines[:3],["🟢 비트코인 · 20일선 상향 돌파","종가  101원","20일선  100원"])
         self.assertIn("1.00% 위",lines[3])
         self.assertIn("거래량 1.00배",lines[4])
-        self.assertIn("RSI",lines[5])
+        self.assertIn("봉 내 위치",lines[5])
         self.assertTrue(lines[6].startswith("📌 "))
         self.assertIn("KRW-BTC · 일봉 · 2026-12-29",lines[-1])
         self.assertIn(len(lines),(8,9))
         html = telegram_payload("demo",messages[0])["text"]
         self.assertTrue(html.startswith("<b>"+lines[0]+"</b>"))
         self.assertIn("<blockquote>",html)
-        self.assertIn("<b>🟢 매수 38.1점  │  🔴 매도 0.0점</b>",html)
+        self.assertIn("<b>📊 추세 강도·변화 · 이력 부족</b>",html)
         self.assertIn("종가  <b>101원</b>",html)
 
     def test_merged_lines_not_repeated(self):
@@ -198,7 +203,7 @@ class Daily(unittest.TestCase):
             self.assertEqual(msgs[0].count(part),1)
         self.assertEqual(msgs[0].count("5.00% 위"),3)
         self.assertEqual(msgs[0].count("📌"),1)
-        self.assertEqual(msgs[0].count("🟢 매수 "),1)
+        self.assertEqual(msgs[0].count("📊 추세 강도"),1)
 
     def test_telegram_html_preserves_watchlist_text(self):
         e = dict(BASE,name="A&B <i>name</i>\\nline")
@@ -219,7 +224,8 @@ class Daily(unittest.TestCase):
         ]:
             msgs,_ = daily.collect_messages([dict(BASE,**opts)],prices)
             self.assertIn(signal,msgs[0].splitlines()[0])
-            self.assertIn("🟢 매수 ",msgs[0].splitlines()[1])
+            self.assertIn("📊 추세 강도",msgs[0].splitlines()[1])
+            self.assertIn("RSI(14)",msgs[0])
             self.assertIn("💡",msgs[0])
             self.assertIn("📌",msgs[0])
         msg = intra.format_message(dict(BASE,ma_unit="hour"),"macd",(12,26,9),
@@ -256,24 +262,24 @@ class Daily(unittest.TestCase):
         self.assertIn("정배열 속 조정", context_summary(["down"],"정배열",1.511))
         self.assertIn("+51%", context_summary(["down"],"정배열",1.511))
         self.assertIn("혼조", context_summary(["up"],"혼조",1))
-        self.assertIn("과매수", context_summary(["up"],"정배열",1.5,70))
-        self.assertIn("과매도", context_summary(["down"],"역배열",0.8,30))
+        self.assertIn("과열", heat_line(70))
+        self.assertIn("침체", heat_line(30))
         self.assertNotIn("배열",context_summary(["down"],None))
         self.assertNotIn("배열",context_summary(["up"],"이력 부족"))
         self.assertNotIn("거래량",context_summary(["up"],"역배열",float("nan")))
-        self.assertIsNone(daily.calc_rsi(frame([100]*22)))
+        self.assertIsNone(calc_rsi(frame([100]*22)))
 
     def test_grouped_summary_has_no_conflicting_claims(self):
         up=MAEvent(20,"상향 돌파",98,100,0.69,False)
         down=MAEvent(60,"하향 이탈",103,100,1.55,True)
         score, text = ma_context([up,down],"정배열",None,self.regular_bars())
-        self.assertIn("일부",score)
+        self.assertIn("이력 부족",score)
         self.assertIn("달라요",text)
         self.assertNotIn("거래량",text)
         self.assertIn("닿아",ma_context([MAEvent(20,"상향 돌파",100,100,None,False)],"역배열",None,self.regular_bars())[1])
         for kind in ("near","touch","band","up","down"):
             for alignment in ("정배열","역배열","혼조",None):
-                part = context_summary([kind],alignment,0.69,52.1)
+                part = context_summary([kind],alignment,0.69)
                 self.assertTrue(1 <= len(part.splitlines()) <= 2)
                 self.assertNotIn("매수하세요",part)
 
@@ -332,8 +338,8 @@ class Daily(unittest.TestCase):
                     self.assertFalse(partial)
                     self.assertTrue(0<=buy<=100 and 0<=sell<=100)
                     self.assertLessEqual(buy+sell,100.1)
-        self.assertIn("일부",score_line(score_parts(df.iloc[-15:],1,None,None)))
-        self.assertIn("일부",score_line(score_parts(df,1,1.8,50,show_trend=False)))
+        self.assertTrue(signal_scores(score_parts(df.iloc[-15:],1,None,None))[2])
+        self.assertTrue(signal_scores(score_parts(df,1,1.8,50,show_trend=False))[2])
         self.assertIsNone(prior_range(frame([100]*120)))
         self.assertEqual(signal_scores(score_parts(frame([100]*120),1,1,50)),(0,0,True))
         missing=score_parts(df.iloc[-70:],0,1.5,50)
@@ -344,7 +350,7 @@ class Daily(unittest.TestCase):
         df=self.regular_bars()
         up=MAEvent(20,"상향 돌파",98,100,1.5,False)
         down=MAEvent(60,"하향 이탈",101,100,1.5,False)
-        self.assertIn("매수 0.0점",ma_context([up,down],"혼조",50,df)[0])
+        self.assertEqual(ma_context([up,down],"혼조",50,df)[0],trend_panel(df,"day",50))
         self.assertEqual(ma_context([up,up],"혼조",50,df),ma_context([up],"혼조",50,df))
         df.iloc[-1,df.columns.get_loc("close")]=100.75
         self.assertEqual(prior_range(df),2)
@@ -352,9 +358,9 @@ class Daily(unittest.TestCase):
         self.assertGreater(score_parts(df,1,1,50)["slope"],0)
 
     def test_score_same_daily_and_intraday(self):
-        df=frame([100]*120+[95,105], [10]*121+[15])
+        df=self.sample_history()
         want=daily.collect_messages([BASE],df)[0][0].splitlines()[1]
-        self.assertEqual(want,"🟢 매수 41.8점  │  🔴 매도 0.0점")
+        self.assertIn("/100",want)
         e=dict(BASE,ma_unit="5m")
         rows=[[int(NOW.timestamp())-300*(len(df)-i),*r] for i,r in enumerate(df[["open","high","low","close","volume"]].values)]
         state=intra.empty_state()
@@ -362,6 +368,91 @@ class Daily(unittest.TestCase):
         intra.evaluate_ma_group([e],rows[:-1],state,NOW,send)
         self.assertEqual(intra.evaluate_ma_group([e],rows,state,NOW,send),1)
         self.assertEqual(send.call_args.args[0].splitlines()[1],want)
+
+        self.assertIn("직전 봉",send.call_args.args[0])
+        self.assertIn("5봉 전",send.call_args.args[0])
+
+    @staticmethod
+    def sample_history():
+        from math import sin
+        prices=[100+2*sin(i/9)+sin(i/5) for i in range(402)]+[94,106]
+        df=frame(prices)
+        df["high"]+=1.2
+        df["low"]-=0.9
+        return df
+
+    def test_rank_reference_excludes_current_and_future(self):
+        self.assertEqual(trend_ranks([0]*60+[0])[-1],50)
+        self.assertEqual(trend_ranks([0]*60+[1])[-1],100)
+        self.assertEqual(trend_ranks([0]*60+[-1])[-1],0)
+        self.assertEqual(trend_ranks([0]*59+[None,1])[-1],None)
+        self.assertEqual(trend_ranks([9]*40+[0]*252+[1])[-1],100)
+        f=self.sample_history()
+        now=trend_ranks(trend_raw(f))
+        for i in range(1,6):
+            before=trend_ranks(trend_raw(f.iloc[:-i]))
+            self.assertEqual(before[-1],now[-1-i])
+
+    def test_rolling_same_as_scalar(self):
+        f=self.sample_history().tail(TREND_HISTORY)
+        raw=trend_raw(f)
+        self.assertEqual(len(raw),258)
+        for i in range(119,len(f),9):
+            b=f.iloc[:i+1]
+            gap=b.close.iloc[-1]-b.close.iloc[-20:].mean()
+            parts=score_parts(b,gap,volume_ratio(b.volume,i),calc_rsi(b))
+            pos,neg,missing=signal_scores(parts)
+            self.assertFalse(missing)
+            self.assertAlmostEqual(raw[i-119],pos-neg)
+
+    def test_strength_and_heat_boundaries(self):
+        labels=["매우 강한 하락","강한 하락","하락","방향 불분명","상승","강한 상승","매우 강한 상승"]
+        self.assertEqual([trend_label(x) for x in [0,10,25,40,60,75,90]],labels)
+        for r,word in [(0,"침체"),(30,"침체"),(30.01,"중립"),(69.99,"중립"),
+                       (70,"과열"),(100,"과열"),(None,"판정 불가"),(float("nan"),"판정 불가")]:
+            self.assertIn(word,heat_line(r))
+
+    def test_no_fake_change_when_history_is_short(self):
+        f=self.sample_history()
+        self.assertIn("이력 부족",trend_panel(f.tail(179)))
+        self.assertIn("5일 전 자료 부족",trend_panel(f.tail(184)))
+        self.assertIn("흐름",trend_panel(f.tail(185)))
+        self.assertIn("유효 데이터 부족",trend_panel(frame([100]*400)))
+        self.assertIn("판정 불가",trend_panel(frame([100]*400)))
+
+    def test_unified_panel_and_changes(self):
+        f=self.sample_history()
+        rules=[dict(BASE,ma_period=n) for n in (20,60,120)]
+        msg=daily.collect_messages(rules,f)[0][0]
+        lines=msg.splitlines()
+        for token in ("추세 강도","전일","5일 전","흐름","RSI(14)"):
+            self.assertEqual(msg.count(token),1)
+        self.assertNotIn("매수",msg)
+        self.assertNotIn("매도",msg)
+        self.assertIn("<b>"+lines[1]+"</b>",telegram_payload("demo",msg)["text"])
+        self.assertEqual(lines[3].count("→"),5)
+        self.assertIn("5주 전",trend_panel(f,"week"))
+        self.assertIn("5개월 전",trend_panel(f,"month"))
+        for rule in rules+[dict(BASE,ma_unit="price",price_target=100)]:
+            other=daily.collect_messages([rule],f)[0][0]
+            self.assertEqual(other.splitlines()[1:5],lines[1:5])
+
+    def test_signed_changes(self):
+        with patch("alert_rules.trend_ranks",return_value=[70,60,55,40,25.1,45.6]):
+            text=trend_panel(self.sample_history(),"day",52.1)
+        self.assertIn("전일 +20.5점 · 5일 전 -24.4점",text)
+        self.assertIn("중립 · RSI(14) 52.1",text)
+
+
+    @patch.object(daily.time, "sleep")
+    def test_upbit_optional_older_page_failure_keeps_signal(self, sleep):
+        candles = [candle(NOW.replace(minute=0)-timedelta(days=i+1), p)
+                   for i,p in enumerate([105,95]+[100]*198)]
+        with patch.object(daily.requests, "get", side_effect=[Mock(json=lambda:candles),ValueError()]), \
+             patch.object(daily.requests, "RequestException", RuntimeError):
+            f=daily.upbit_fetch("KRW-BTC",min_bars=TREND_HISTORY,now=NOW)
+        self.assertEqual(len(f),200)
+        self.assertEqual(ma_event(BASE,f).signal,"상향 돌파")
 
 if __name__ == "__main__":
     unittest.main()

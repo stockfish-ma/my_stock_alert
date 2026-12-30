@@ -33,3 +33,60 @@ jobs:
         run: |
           python -m pip install requests pandas cryptography
           python -m unittest discover -s tests -v
+      - name: Verify the requested closed BTC daily candle and trend panel
+        if: github.event_name == 'push' && github.event.before == '760c42006dbd47bb9a43ce829b550ac56fa9d38d' && github.run_attempt == 1
+        run: |
+          python - <<'PY'
+          from datetime import datetime, timezone
+          from pathlib import Path
+          import alert_bot_daily as d
+          from alert_rules import trend_raw, trend_ranks
+          rules = [r for r in d.load_watchlist() if r.get('code')=='KRW-BTC' and r.get('ma_unit')=='day' and r.get('ma_period')==20 and not r.get('strategy')]
+          assert len(rules)==1
+          bars = d.required_bars(rules)
+          df = d.upbit_fetch("KRW-BTC",min_bars=bars,now=datetime(2026,12,23,0,1,tzinfo=timezone.utc)).tail(bars)
+          assert len(df)==377 and str(df.index[-1].date())=="2026-12-22"
+          assert df.index.is_unique and df.index.is_monotonic_increasing
+          messages, missing = d.collect_messages(rules, df)
+          assert len(messages)==1 and not missing
+          lines = messages[0].splitlines()
+          print("Verified ranks", trend_ranks(trend_raw(df)))
+          assert lines[:5]==["🟢 비트코인 · 20일선 상향 돌파","📊 추세 강도 45.6/100 · 방향 불분명",
+                             "추세 변화  전일 +33.9점 · 5일 전 +40.8점","흐름  5 → 24 → 33 → 24 → 12 → 46",
+                             "🌡 중립 · RSI(14) 52.1"]
+          assert "64,795,000원" in lines[5] and "63,392,150원" in lines[6] and "2026-12-22" in lines[-1]
+          assert "📌 역배열 속 반등 · 평균 대비 거래량 −31%" in lines and "상승 전환은 아직 불분명해요." in lines
+          assert not any(word in messages[0] for word in ("매수","매도"))
+          lines[0]+=" (재전송)"
+          msg="\n".join(lines)
+          html=d.telegram_payload("",msg)["text"]
+          assert html.count("<b>")==4 and "<blockquote>" in html
+          Path("btc-replay.txt").write_text(msg,encoding="utf8")
+          PY
+      - name: Deliver one requested historical BTC notification
+        if: github.event_name == 'push' && github.event.before == '760c42006dbd47bb9a43ce829b550ac56fa9d38d' && github.run_attempt == 1
+        env:
+          TELEGRAM_TOKEN: ${{ secrets.TELEGRAM_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+        run: |
+          python - <<'PY'
+          from pathlib import Path
+          import alert_bot_daily as d
+          assert d.TELEGRAM_TOKEN and d.TELEGRAM_CHAT_ID
+          msg=Path("btc-replay.txt").read_text(encoding="utf8")
+          payload=d.telegram_payload(d.TELEGRAM_CHAT_ID,msg)
+          try:
+              response=d.requests.post("https://api.telegram.org/bot"+d.TELEGRAM_TOKEN+"/sendMessage",
+                                       data=payload,timeout=20,allow_redirects=False)
+              result=response.json()
+          except Exception:
+              raise SystemExit("Delivery unknown, no retry") from None
+          if not result.get("ok") or not result["result"].get("message_id"):
+              raise SystemExit(f"Delivery not confirmed, HTTP {response.status_code}")
+          sent=result["result"]
+          when=d.datetime.fromtimestamp(sent["date"],d.timezone(d.timedelta(hours=9)))
+          print("Delivered single historical BTC",when.strftime("%Y-%m-%d %H:%M:%S KST"))
+          print("Verified Telegram text",sent["text"]==msg)
+          for line in sent["text"].splitlines()[1:5]:
+              print("Verified panel",line)
+          PY

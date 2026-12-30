@@ -9,7 +9,7 @@ from __future__ import annotations
 import argparse
 from alert_rules import (
     minimum_bars, ma_event, trend, ma_messages, explain_signal, telegram_payload,
-    caption, symbol, money, indicator_context,
+    caption, symbol, money, indicator_context, TREND_HISTORY,
 )
 import base64
 from collections import defaultdict
@@ -236,7 +236,6 @@ def signals(rows, strategy, params):
         return (prev < 0) & (delta >= 0), (prev > 0) & (delta <= 0)
     df["signal"] = ""
     df["detail"] = ""
-    df["score_gap"] = 0.0
     if strategy == "ma":
         (p,) = params
         ma = close.rolling(p).mean()
@@ -248,7 +247,6 @@ def signals(rows, strategy, params):
         a, b = params
         fast, slow = close.rolling(a).mean(), close.rolling(b).mean()
         delta = fast - slow
-        df["score_gap"] = delta
         up = (delta.shift(1) <= 0) & (delta > 0)
         down = (delta.shift(1) >= 0) & (delta < 0)
         df.loc[up, "signal"] = "🟡 골든크로스"
@@ -260,7 +258,6 @@ def signals(rows, strategy, params):
         macd = close.ewm(span=a, adjust=False).mean() - close.ewm(span=b, adjust=False).mean()
         line = macd.ewm(span=c, adjust=False).mean()
         hist = macd - line
-        df["score_gap"] = hist
         df.loc[(hist.shift(1) <= 0) & (hist > 0), "signal"] = "🟡 MACD 골든크로스"
         df.loc[(hist.shift(1) >= 0) & (hist < 0), "signal"] = "🔵 MACD 데드크로스"
         df["detail"] = [f"MACD: {v:.4g} / 시그널: {w:.4g}" for v, w in zip(macd, line)]
@@ -280,10 +277,10 @@ def signals(rows, strategy, params):
 def format_message(e, strategy, params, row, frame):
     t = datetime.fromtimestamp(int(row["end"]), UTC).astimezone(KST)
     icon, signal = row["signal"].split(" ", 1)
-    score, summary = indicator_context(row["signal"], frame, row["score_gap"])
+    panel, summary = indicator_context(row["signal"], frame, e["ma_unit"])
     unit = LABELS[e["ma_unit"]]
     label = {"cross": f"{params[0]}×{params[-1]}", "macd": "MACD", "bb": "BB", "ma": "이평선"}[strategy]
-    return "\n".join([f"{icon} {symbol(e)} · {unit} {signal}", score,
+    return "\n".join([f"{icon} {symbol(e)} · {unit} {signal}", panel,
                        f"종가  {money(e, row['close'])}",
                        f"{label}  {row['detail']}" if strategy == "cross" else row["detail"],
                        "💡 " + explain_signal(row["signal"]),
@@ -640,7 +637,10 @@ def run():
                         bars[unit] = store[unit] = merge_records(previous, completed)
                 else:
                     for unit, choices in by_unit.items():
-                        needed = min(MAX_HISTORY, max(max(max(history_needed(s, p), minimum_bars(e)) for e,s,p,k in choices) + 40, 200))
+                        signal_bars = max(max(history_needed(s, p), minimum_bars(e))
+                                          for e, s, p, k in choices)
+                        catchup = math.ceil(CATCHUP_HOURS * 60 / UNITS[unit])
+                        needed = min(MAX_HISTORY, max(signal_bars + 40, TREND_HISTORY + catchup))
                         try:
                             bars[unit] = api.crypto(code, unit, needed, now) if market == "crypto" else api.us(code, unit, needed, now, calendars[market])
                         except Exception as exc:

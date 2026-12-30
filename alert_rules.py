@@ -4,6 +4,10 @@ from dataclasses import dataclass
 from html import escape
 
 VOLUME_PERIOD = 20
+RANK_WINDOW = 252
+MIN_REFERENCE = 60
+CHANGE_BARS = 5
+TREND_HISTORY = 120 + RANK_WINDOW + CHANGE_BARS
 TREND_PERIODS = (20, 60, 120)
 # Each MA splits its budget equally between its two pairwise comparisons.
 MA_WEIGHTS = {20: 14, 60: 10, 120: 6}
@@ -240,35 +244,34 @@ def alignment_parts(values, scale):
     return parts
 
 
-def score_parts(frame, gap, ratio, rsi, *, show_trend=True, gap_scale=1.0):
-    """Signed contributions. None marks missing inputs, zero means neutral evidence."""
-    scale = prior_range(frame)
-    close = frame["close"]
-    last = frame.iloc[-1]
+def _components(scale, gap, high, low, price, means, earlier, ratio, rsi):
+    """Signed trend evidence. A missing component invalidates the observation."""
     parts = dict.fromkeys(("breakout", "position", "slope", "volume", "rsi"))
     if gap == 0:
-        # Nondirectional events don't receive direction or volume points.
         parts["breakout"] = parts["volume"] = 0.0
     elif gap is not None and isfinite(gap) and scale is not None:
-        strength = tanh(gap / (gap_scale * scale))
+        strength = tanh(gap / scale)
         parts["breakout"] = 25 * strength
         if ratio is not None and isfinite(ratio) and ratio >= 0:
             parts["volume"] = 15 * strength * min(1.0, ratio / 2)
-
-    high, low, price = last["high"], last["low"], last["close"]
     if all(map(isfinite, (high, low, price))) and low <= price <= high:
         span = max(high - low, (scale or 0) / 4)
         parts["position"] = 10 * (2 * price - high - low) / span if span else 0.0
-
-    means = averages(close) if show_trend else {}
     parts.update(alignment_parts(means, scale))
-    if scale is not None and 20 in means and len(close) >= 25:
-        earlier = close.iloc[-25:-5].mean(skipna=False)
-        if isfinite(earlier):
-            parts["slope"] = 10 * tanh((means[20] - earlier) / scale)
+    if scale is not None and 20 in means and earlier is not None and isfinite(earlier):
+        parts["slope"] = 10 * tanh((means[20] - earlier) / scale)
     if rsi is not None and isfinite(rsi) and 0 <= rsi <= 100:
         parts["rsi"] = 10 * max(-1.0, min(1.0, (rsi - 50) / 30))
     return parts
+
+
+def score_parts(frame, gap, ratio, rsi, *, show_trend=True):
+    """Single-bar version for checking the rolling calculation."""
+    close = frame["close"]
+    last = frame.iloc[-1]
+    earlier = close.iloc[-25:-5].mean(skipna=False) if len(frame) >= 25 else None
+    return _components(prior_range(frame), gap, last["high"], last["low"], last["close"],
+                       averages(close) if show_trend else {}, earlier, ratio, rsi)
 
 
 def signal_scores(parts):
@@ -278,12 +281,91 @@ def signal_scores(parts):
     return round(buy, 1), round(sell, 1), len(values) != len(parts)
 
 
-def score_line(parts):
-    buy, sell, partial = signal_scores(parts)
-    return f"🟢 매수 {buy:.1f}점  │  🔴 매도 {sell:.1f}점" + (" · 일부" if partial else "")
+def trend_raw(frame):
+    """Compute at most 258 values without a DataFrame slice per historical bar."""
+    import numpy as np
+    f = frame.tail(TREND_HISTORY)
+    c, h, l, v = (f[k].astype(float) for k in ("close", "high", "low", "volume"))
+    tr = (np.maximum(h, c.shift()) - np.minimum(l, c.shift())).where(h >= l)
+    scale = tr.shift().rolling(14).mean()
+    volume = v / v.shift().rolling(VOLUME_PERIOD).mean().replace(0, np.nan)
+    change = c.diff()
+    movement = change.abs().rolling(14).sum()
+    rsi = 100 * change.clip(lower=0).rolling(14).sum() / movement.replace(0, np.nan)
+    ma = [c.rolling(n).mean() for n in TREND_PERIODS]
+    values = []
+    series = (scale, c, h, l, volume, rsi, ma[0].shift(5), *ma)
+    for width, price, high, low, ratio, r, earlier, a, b, z in zip(
+            *(x.to_numpy()[119:] for x in series)):
+        if width <= 0 or not all(map(isfinite, (width, price, high, low, ratio, r, earlier, a, b, z))):
+            values.append(None)
+            continue
+        parts = _components(width, price-a, high, low, price, {20:a,60:b,120:z}, earlier, ratio, r)
+        pos, neg, partial = signal_scores(parts)
+        values.append(None if partial else round(pos-neg, 1))
+    return values
 
 
-def context_summary(kinds, alignment, ratio=None, rsi=None):
+def trend_ranks(values):
+    """Oldest to newest. Each observation has its own strictly earlier reference."""
+    ranks = []
+    for i in range(len(values)-CHANGE_BARS-1, len(values)):
+        if i < MIN_REFERENCE or values[i] is None:
+            ranks.append(None)
+            continue
+        past = [x for x in values[max(0, i-RANK_WINDOW):i] if x is not None]
+        if len(past) < MIN_REFERENCE:
+            ranks.append(None)
+            continue
+        lower = sum(x < values[i] for x in past)
+        tied = past.count(values[i])
+        ranks.append(round(100 * (lower + tied / 2) / len(past), 1))
+    return ranks
+
+
+def trend_label(value):
+    for floor, label in ((90,"매우 강한 상승"), (75,"강한 상승"), (60,"상승"),
+                         (40,"방향 불분명"), (25,"하락"), (10,"강한 하락")):
+        if value >= floor:
+            return label
+    return "매우 강한 하락"
+
+
+def heat_line(rsi):
+    if rsi is None or not isfinite(rsi) or not 0 <= rsi <= 100:
+        return "🌡 RSI(14) 판정 불가"
+    state = "과열" if rsi >= 70 else "침체" if rsi <= 30 else "중립"
+    shown = f"{rsi:.1f}"
+    if state == "중립" and shown in ("30.0", "70.0"):
+        shown = ">30" if rsi < 50 else "<70"
+    return f"🌡 {state} · RSI(14) {shown}"
+
+
+def trend_panel(frame, unit="day", rsi=None):
+    """Use one continuous measure for all event types, including intraday catch-up."""
+    values = trend_raw(frame) if len(frame) >= 120 + MIN_REFERENCE else []
+    ranks = trend_ranks(values)
+    now = ranks[-1]
+    if now is None:
+        reason = "이력 부족" if len(frame) < 120 + MIN_REFERENCE else "유효 데이터 부족"
+        lines = [f"📊 추세 강도·변화 · {reason}"]
+    else:
+        labels = {"day":("전일","5일 전"), "price":("전일","5일 전"),
+                  "week":("전주","5주 전"), "month":("전월","5개월 전")}
+        one, five = labels.get(unit, ("직전 봉","5봉 전"))
+        def delta(old):
+            if old is None:
+                return "자료 부족"
+            return f"{now-old:+.1f}점" if now != old else "보합"
+        lines = [f"📊 추세 강도 {now:.1f}/100 · {trend_label(now)}",
+                 f"추세 변화  {one} {delta(ranks[-2])} · {five} {delta(ranks[0])}"]
+        if None not in ranks:
+            lines.append("흐름  " + " → ".join(f"{x:.0f}" for x in ranks))
+    lines.append(heat_line(calc_rsi(frame) if rsi is None else rsi))
+    return "\n".join(lines)
+
+
+def context_summary(kinds, alignment, ratio=None):
     """One or two lines from this closed bar, without forecasting the next one."""
     kinds = set(kinds)
     up = kinds == {"up"}
@@ -319,18 +401,13 @@ def context_summary(kinds, alignment, ratio=None, rsi=None):
             sign = "−" if change < 0 else "+"
             lead = f"{setup} · 평균 대비 거래량 {sign}{abs(change)}%"
         return lead + f"\n{direction} 전환은 아직 불분명해요."
-    if rsi is not None and isfinite(rsi):
-        if rsi >= 70:
-            return lead + "\nRSI는 과매수 구간이에요."
-        if rsi <= 30:
-            return lead + "\nRSI는 과매도 구간이에요."
     if change is not None and change != 0:
         level = "많아요" if change > 0 else "적어요"
         return lead + f"\n거래량은 평균보다 {abs(change)}% {level}."
     return lead
 
 
-def indicator_context(signal, frame, gap):
+def indicator_context(signal, frame, unit):
     if "BB" in signal:
         kind = "band"
     elif "골든" in signal or "상향" in signal:
@@ -341,23 +418,16 @@ def indicator_context(signal, frame, gap):
         kind = "unknown"
     ratio = volume_ratio(frame["volume"], len(frame) - 1)
     rsi = calc_rsi(frame)
-    width = 0.1 if "MACD" in signal else 0.25 if "크로스" in signal else 1.0
-    parts = score_parts(frame, gap if kind in ("up", "down") else 0, ratio, rsi, gap_scale=width)
-    return score_line(parts), context_summary([kind], trend(frame["close"]), ratio, rsi)
+    return trend_panel(frame, unit, rsi), context_summary([kind], trend(frame["close"]), ratio)
 
 
-def ma_context(batch, alignment, rsi, frame):
+def ma_context(batch, alignment, rsi, frame, unit="day"):
     kinds = {"상향 돌파":"up", "하향 이탈":"down", "근접":"near"}
     directions = ["touch" if e.close == e.average else kinds[e.signal] for e in batch]
     # Confirmation can use the prior bar's volume. Never mix different measurement times.
     samples = {(event.confirmed, event.volume) for event in batch}
     ratio = batch[0].volume if len(samples) == 1 else None
-    # A group of identical-direction signals receives just one distance contribution.
-    gap = 0
-    if set(directions) in ({"up"}, {"down"}):
-        gap = max((e.close - e.average for e in batch), key=abs)
-    parts = score_parts(frame, gap, ratio, rsi, show_trend=alignment is not None)
-    return score_line(parts), context_summary(directions, alignment, ratio, rsi)
+    return trend_panel(frame, unit, rsi), context_summary(directions, alignment, ratio)
 
 
 def telegram_payload(chat, text):
@@ -368,7 +438,7 @@ def telegram_payload(chat, text):
     for i, line in enumerate(lines[1:], 1):
         if line.startswith("종가  "):
             lines[i] = f"종가  <b>{line[4:]}</b>"
-        elif line.startswith(("📌 ", "🟢 매수 ")):
+        elif line.startswith(("📌 ", "📊 추세 강도")):
             lines[i] = f"<b>{line}</b>"
         elif line.startswith("💡 "):
             lines[i] = f"<blockquote>{line[2:]}</blockquote>"
@@ -405,8 +475,8 @@ def ma_messages(events, unit_label, stamp, frame, extras=""):
                 title = f"📊 {symbol(entry)} · 이평선 신호 {len(batch)}개"
             if unit not in ("day", "week", "month"):
                 title = title.replace(" · ", f" · {unit_label} ", 1)
-            score, summary = ma_context(batch, alignment if show else None, rsi, frame)
-            lines = [title, score, f"종가  {money(entry, first.close)}"]
+            panel, summary = ma_context(batch, alignment if show else None, rsi, frame, unit)
+            lines = [title, panel, f"종가  {money(entry, first.close)}"]
             for event in batch:
                 line = f"{event.label(unit)}  {money(entry, event.average)}"
                 if len(batch) > 1:
