@@ -4,7 +4,7 @@ import re
 import time
 from zoneinfo import ZoneInfo
 
-from trend_engine import UNITS, advance, config, measure
+from trend_engine import DAILY_MODEL, UNITS, advance, config, daily_measure, measure, quick_change
 
 UTC = timezone.utc
 ZONES = {"kr": ZoneInfo("Asia/Seoul"), "us": ZoneInfo("America/New_York"), "crypto": UTC}
@@ -52,7 +52,11 @@ def closed_measure(frame, unit, target, end):
             rows[key] = [key.toordinal(),*(float(row[k]) for k in ("open","high","low","close","volume"))]
     if target not in rows:
         raise ValueError("latest candle not available")
-    result = measure(list(rows.values()))
+    series = list(rows.values())
+    if unit=="day":
+        result = daily_measure(series) or quick_change(series,"day")
+    else:
+        result = measure(series)
     if result:
         result["t"] = end
     return result
@@ -108,6 +112,9 @@ def scan(entries, api, state, now, worker):
         seen.add(key)
         try:
             weights,modes = config(e)
+            extra = {"5m","day"} if modes["crash"]!="off" else set()
+            if modes["breakout"]!="off":
+                extra.add("day")
             if not re.fullmatch(PATTERN[m],code):
                 raise ValueError("bad ticker")
             if m not in markets:
@@ -120,21 +127,23 @@ def scan(entries, api, state, now, worker):
             old = cache["signal"]
             missing = []
             for i,u in enumerate(UNITS[4:],4):
-                if not weights[i] and not (u=="day" and modes["crash"]!="off"):
+                if not weights[i] and u not in extra:
                     continue
                 target,end = targets[u]
-                if checked.get(u)==end:
+                if checked.get(u)==end and (u!="day" or cache.get("model")==DAILY_MODEL):
                     continue
                 try:
                     item = slow(api,m,code,u,target,end,now)
                     parts[u],checked[u] = item,end
+                    if u=="day":
+                        cache["model"]=DAILY_MODEL
                 except Exception as exc:
                     worker.log(f"{key} {u} 확정봉 대기 ({type(exc).__name__})")
                     missing.append(u)
             kr = None
             if m=="crypto" or session:
                 for i,u in enumerate(UNITS[:4]):
-                    if not weights[i] and not (u=="5m" and modes["crash"]!="off"):
+                    if not weights[i] and u not in extra:
                         continue
                     end = worker.expected_close(now,u,session)
                     if not end or checked.get(u)==end:
@@ -151,32 +160,35 @@ def scan(entries, api, state, now, worker):
                             bars = api.us(code,u,132,now,cal)
                         if not bars or bars[-1][0]!=end:
                             raise ValueError("stale bar")
-                        parts[u],checked[u] = measure(bars),end
+                        result=measure(bars)
+                        if u=="5m" and not result:
+                            result=quick_change(bars,u)
+                        parts[u],checked[u] = result,end
                     except Exception as exc:
                         worker.log(f"{key} {u} 마감 시세 대기 ({type(exc).__name__})")
                         missing.append(u)
             # Never interpret a failed request as a zero score or a change in weights.
             if missing:
                 errors += 1
-            if "day" in missing and weights[4] and not parts.get("day"):
-                continue
-            if not any(w and parts.get(u) for u,w in zip(UNITS,weights)):
+            monitored={u:parts[u] for u,w in zip(UNITS,weights) if parts.get(u) and
+                       (w or u in extra)}
+            if not monitored:
                 worker.log(f"{key} 봉 이력 축적 중")
                 continue
-            latest = max(p["t"] for p in parts.values() if p)
-            # Avoid repeatedly sampling an old US/KR close during a holiday.
-            if (old and old.get("asof")==latest and not missing and
-                    old["signature"][:2]==[e["profile"],weights] and
-                    all(old["parts"].get(u,{}).get("t")==p["t"]
-                        for u,p in parts.items() if p and weights[UNITS.index(u)])):
-                cache["missing"] = []
+            latest=max(p["t"] for p in monitored.values())
+            # Compare every cursor, including zero-weight and warmup crash inputs.
+            cursors={u:p["t"] for u,p in monitored.items()}
+            if (old and old.get("cursors")==cursors and
+                    old.get("model")==cache.get("model") and
+                    old["signature"][:2]==[e["profile"],weights]):
+                cache["missing"]=missing
                 continue
-            updated,sent = advance(e,parts,old,ts,api.send)
-            updated["asof"] = latest
+            updated,sent = advance(e,monitored,old,ts,api.send)
+            updated.update(asof=latest,cursors=cursors,model=cache.get("model"))
             cache.update(signal=updated,missing=missing)
             totals += sent
             worker.log(f"{key} 추세 {updated['score']}점 · {len(updated['parts'])}개 주기 · "
-                       + ("첫 기준 저장" if not old else f"발송 {sent}건"))
+                       + ("첫 기준 저장" if not old and not sent else f"발송 {sent}건"))
         except Exception as exc:
             worker.log(f"{key} 추세 검사 실패 ({type(exc).__name__})")
             errors += 1

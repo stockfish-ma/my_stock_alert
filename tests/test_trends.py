@@ -74,7 +74,9 @@ class Rules(unittest.TestCase):
         self.assertIn("급락",send.call_args.args[0])
         self.assertFalse(send.call_args.kwargs["silent"])
         self.assertEqual(engine.advance(e,b,c,T+600,send)[1],0)
-        self.assertEqual(engine.advance(e,b,{},T+600,send)[1],0)
+        # First observation must emit a fresh shock, but not replay stale ones.
+        self.assertEqual(engine.advance(e,b,{},T+600,send)[1],1)
+        self.assertEqual(engine.advance(e,b,{},T+7200,send)[1],0)
 
     def test_recovery_and_profile_reset(self):
         send=Mock(return_value=True)
@@ -132,3 +134,145 @@ class Rules(unittest.TestCase):
         self.assertNotIn("token",str(status))
         self.assertNotIn("history",str(status))
         self.assertFalse(status["crypto:KRW-BTC"]["partial"])
+
+
+class Regression(unittest.TestCase):
+    stock=dict(ENTRY,market="kr",code="005930",profile="stock")
+
+    def setUp(self):
+        self.send=Mock(return_value=True)
+
+    def step(self,state,ts,**parts):
+        return engine.advance(self.stock,parts,state,ts,self.send)
+
+    def test_breakout_all_without_prior_weakness(self):
+        a,_=self.step({},T,day=bar(45,T,[20,60,120]))
+        b,n=self.step(a,T+86400,day=bar(75,T+86400))
+        self.assertEqual(n,1)
+        self.assertIn("20·60·120일선",self.send.call_args.args[0])
+        self.assertIn("상향 돌파",self.send.call_args.args[0])
+        self.assertTrue(self.send.call_args.kwargs["silent"])
+        self.assertEqual(self.step(b,T+86700,day=bar(75,T+86400))[1],0)
+        self.assertEqual(self.send.call_count,1)
+
+    def test_yesterday_does_not_mask_intraday(self):
+        a,_=self.step({},T,day=bar(50,T))
+        day=bar(35,T+86400,change=-5.5)
+        b,n=self.step(a,T+86400,day=day)
+        self.assertEqual(n,1)
+        c,n=self.step(b,T+86700,day=day,**{"5m":bar(5,T+86700,change3=-7)})
+        self.assertEqual(n,1)
+        self.assertIn("7.0%",self.send.call_args.args[0])
+        self.assertFalse(self.send.call_args.kwargs["silent"])
+        d,n=self.step(c,T+87000,day=day,**{"5m":bar(5,T+87000,change3=-7)})
+        self.assertEqual(n,0)
+        self.assertEqual(self.send.call_count,2)
+
+    def test_new_crash_during_rebaseline(self):
+        a,_=self.step({},T,day=bar(50,T))
+        a["signature"][1]=[0,0,0,0,100,0,0]
+        _,n=self.step(a,T+300,day=bar(50,T),**{"5m":bar(1,T+300,change3=-6)})
+        self.assertEqual(n,1)
+
+    def test_more_history_is_not_a_reset(self):
+        a,_=self.step({},T,day=bar(50,T),hour=dict(bar(54,T),periods=[20]))
+        a["last"]=dict(ts=T,score=50,rank=1)
+        b,_=self.step(a,T+3600,day=bar(50,T),hour=dict(bar(54,T+3600),periods=[20,60]))
+        self.assertEqual(b["history"][0],a["history"][0])
+        self.assertEqual(b["last"],a["last"])
+        c,n=self.step(b,T+86400,day=bar(48,T+86400,[120],-6),hour=bar(48,T+86400))
+        self.assertEqual(n,1)
+        self.assertIn("급락",self.send.call_args.args[0])
+        self.assertIn("120일선",self.send.call_args.args[0])
+
+    def test_crash_with_120_and_repeat(self):
+        a,_=self.step({},T,day=bar(65,T))
+        d=bar(22,T+86400,[120],-7)
+        b,n=self.step(a,T+86400,day=d)
+        self.assertEqual(n,1)
+        self.assertIn("120일선",self.send.call_args.args[0])
+        self.assertIn("급락",self.send.call_args.args[0])
+        self.assertEqual(self.step(b,T+86500,day=d)[1],0)
+
+    def test_independent_close_next_day_during_short_shock(self):
+        a,_=self.step({},T,day=bar(50),**{"5m":bar(50)})
+        active=bar(30,T+300,change3=-3)
+        b,n=self.step(a,T+300,day=bar(50),**{"5m":active})
+        self.assertEqual(n,1)
+        c,n=self.step(b,T+600,day=bar(33,T+600,[120],-6),**{"5m":active})
+        self.assertEqual(n,1)
+        self.assertIn("일봉 6.0%",self.send.call_args.args[0])
+        self.assertNotIn("5분봉",self.send.call_args.args[0])
+        self.assertIn("120일선",self.send.call_args.args[0])
+        self.assertEqual(self.step(c,T+87000,day=bar(25,T+87000,[120],-8))[1],1)
+
+    def test_no_fake_breakout_when_ma_added_or_price_touches_twice(self):
+        low=dict(bar(45,T,[20]),periods=[20],above=[])
+        touch=dict(bar(48,T+86400),periods=[20,60],above=[60])
+        a,_=self.step({},T,day=low)
+        b,n=self.step(a,T+86400,day=touch)
+        self.assertEqual(n,1)
+        self.assertIn("20일선",self.send.call_args.args[0])
+        self.assertNotIn("60일선",self.send.call_args.args[0])
+        self.assertEqual(self.step(b,T+172800,day=bar(55,T+172800))[1],0)
+
+    def test_breakout_off_and_custom_sound(self):
+        a,_=self.step({},T,day=bar(45,T,[60]))
+        for mode in ("off","sound"):
+            rule=dict(self.stock,alerts={"breakout":mode})
+            _,n=engine.advance(rule,{"day":bar(75,T+86400)},a,T+86400,self.send)
+            self.assertEqual(n,int(mode=="sound"))
+        self.assertFalse(self.send.call_args.kwargs["silent"])
+
+    def test_short_only_before_warmup_retry_and_legacy_migration(self):
+        data=rows()[-4:]
+        data[-1][4]=182
+        p={"5m":engine.quick_change(data,"5m")}
+        with self.assertRaises(RuntimeError):
+            engine.advance(self.stock,p,{},T,Mock(return_value=False))
+        a,n=engine.advance(self.stock,p,{},T,self.send)
+        self.assertEqual(n,1)
+        self.assertIn("9.0%",self.send.call_args.args[0])
+        self.assertIsNone(a["score"])
+        self.assertEqual(engine.advance(self.stock,p,a,T+300,self.send)[1],0)
+        legacy={"parts":{"day":bar(30,T,change=-6)},"crash":True,"ts":T}
+        _,n=self.step(legacy,T+300,day=legacy["parts"]["day"],**{"5m":bar(30,T+300,change3=-7)})
+        self.assertEqual(n,1)
+        self.assertNotIn("일봉 6.0%",self.send.call_args.args[0])
+
+    def test_daily_only_changes_and_fixed_prior_atr(self):
+        import math
+        data=rows()
+        for r in data:
+            r[2],r[3]=202,198
+        data[-1][4]=210
+        data[-1][2]=216
+        # mean differences for a single +10 change, prior TR exactly 4
+        a,b,z=10/20,10/60,10/120
+        expected=50+.5*(15*math.tanh((a-b)/8)+10*math.tanh((a-z)/8)
+                      +15*math.tanh((b-z)/8)+25*math.tanh(b/4)
+                      +20*math.tanh((10-b)/8)+15*math.tanh(a/4))
+        self.assertEqual(engine.daily_measure(data)["score"],round(expected,2))
+        data[-1][2]=999
+        self.assertEqual(engine.daily_measure(data)["score"],round(expected,2))
+        self.assertEqual(engine.daily_measure(rows())["score"],50)
+        self.assertNotIn("model",engine.measure(data))
+
+    @patch.object(feed.time,"sleep")
+    @patch.object(feed,"slow")
+    def test_worker_refresh_same_end_with_changed_model_and_early_crash(self,slow,sleep):
+        worker=Mock(wraps=bot)
+        worker.save_state=Mock()
+        api=Mock()
+        api.send.return_value=True
+        data=rows(0,T-120)[-4:]
+        data[-1][4]=184
+        api.crypto.return_value=data
+        slow.side_effect=lambda a,m,c,u,target,end,now: bar(55,end)
+        s=bot.empty_state()
+        self.assertEqual(feed.scan([ENTRY],api,s,NOW,worker),(1,0))
+        self.assertEqual(feed.scan([ENTRY],api,s,NOW,worker),(0,0))
+        self.assertEqual(api.send.call_count,1)
+        s["trend"]["crypto:KRW-BTC"].pop("model")
+        self.assertEqual(feed.scan([ENTRY],api,s,NOW,worker),(0,0))
+        self.assertEqual(slow.call_count,4)

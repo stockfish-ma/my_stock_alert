@@ -230,7 +230,7 @@
   <div id="preset-fields">
     <label for="new-profile">투자 유형</label>
     <select id="new-profile"><option value="auto">자동 선택</option><option value="stock">개별 주식</option><option value="crypto">가상자산</option><option value="index">장기 지수</option></select>
-    <p class="help">종목당 한 번만 추가하세요. 분봉부터 월봉까지 종합해 중요할 때 알려요. 첫 검사에서는 기준만 저장해요.</p>
+    <p class="help">종목당 한 번만 추가하세요. 분봉부터 월봉까지 종합해 중요할 때 알려요. 첫 검사에서도 새 급락은 즉시 알려요.</p>
   </div>
   <div id="single-fields" hidden>
   <label for="unit">봉 단위</label>
@@ -375,8 +375,8 @@ const byId=id=>document.getElementById(id);
 const presetWeights={crypto:[5,5,10,20,35,20,5],stock:[3,4,6,12,40,25,10],index:[1,1,3,5,30,35,25]};
 const investment={crypto:"가상자산",stock:"개별 주식",index:"장기 지수"};
 const units=["5분봉","15분봉","30분봉","1시간봉","일봉","주봉","월봉"];
-const modes={watch:"silent",warning:"sound",danger:"sound",urgent:"sound",crash:"sound",recovery:"silent"};
-const labels={watch:"주의",warning:"경고",danger:"위험",urgent:"긴급",crash:"급락 감지",recovery:"추세 회복"};
+const modes={watch:"silent",warning:"sound",danger:"sound",urgent:"sound",crash:"sound",recovery:"silent",breakout:"silent"};
+const labels={watch:"주의",warning:"경고",danger:"위험",urgent:"긴급",crash:"급락 감지",recovery:"추세 회복",breakout:"일봉 상향 돌파"};
 const tickers={"000660":"SK하이닉스","005930":"삼성전자","KRW-BTC":"비트코인",NVDA:"엔비디아",GOOGL:"알파벳",TSM:"TSMC",QQQ:"나스닥 100"};
 let latestScores={},currentTrend=null;
 const active=e=>e.enabled!==false;
@@ -453,8 +453,8 @@ function editTrend(idx){
     ${Object.entries({off:"끄기",silent:"🔕 무음",sound:"🔔 소리"}).map(([v,label])=>`<option value="${v}" ${chosen[k]===v?"selected":""}>${label}</option>`).join("")}
     </select></label>`).join("")}
     <details class="advanced"><summary>언제 알림이 오나요?</summary>
-    <p class="help">분봉마다 보내지 않아요. 추세 약화 폭과 새 이평선 이탈, 여러 주기의 동시 하락, 거래량을 함께 봐요. 120일선 신규 이탈은 최소 경고예요. 같은 방향의 반복 알림은 기본 1시간 제한하고, 더 심한 경고는 먼저 알려요.</p>
-    <p class="help">급락은 5분봉 3개 누적 또는 직전 일봉 대비 하락으로 판단해요. 가상자산 3%·6%, 개별 주식 2.5%·5%, 장기 지수 1.5%·3%예요. 첫 검사 때는 기준만 저장해요.</p></details>
+    <p class="help">일봉 종가가 20·60·120일선을 상향 돌파하면 점수와 무관하게 한 건으로 알려요. 추세 약화 폭과 새 이평선 이탈, 여러 주기의 동시 하락, 거래량을 함께 봐요. 120일선 신규 이탈은 최소 경고예요. 같은 방향의 반복 알림은 기본 1시간 제한하고, 더 심한 경고는 먼저 알려요.</p>
+    <p class="help">일봉 점수는 직전 14일 평균 진폭을 반영해요. 급락은 5분봉 3개 누적 또는 직전 일봉 대비 하락으로 판단해요. 가상자산 3%·6%, 개별 주식 2.5%·5%, 장기 지수 1.5%·3%예요. 첫 검사에도 최근 급락은 알려요.</p></details>
     <details class="advanced"><summary>알림 예시</summary>
     <p class="help" style="white-space:pre-line">🔴 ${escapeHtml(displayName(e))} | 하락 경고
 📊 추세 32점  ▼18 (전일 대비)

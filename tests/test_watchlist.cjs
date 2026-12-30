@@ -81,7 +81,7 @@ vm.runInContext(html.match(/<script>([\s\S]*?)<\/script>/)[1],ctx);
     ctx.adjust(1,v);
     assert.equal(vm.runInContext("currentTrend.weights.reduce((s,x)=>s+x,0)",ctx),100);
   }
-  for(const k of ["watch","warning","danger","urgent","crash","recovery"])els["mode-"+k].value="silent";
+  for(const k of ["watch","warning","danger","urgent","crash","recovery","breakout"])els["mode-"+k].value="silent";
   conflict=true;
   await ctx.saveTrend();
   assert.equal(data[id].profile,"index");
@@ -89,6 +89,7 @@ vm.runInContext(html.match(/<script>([\s\S]*?)<\/script>/)[1],ctx);
   await ctx.saveTrend();
   assert.equal(data[id].weights[1],20);
   assert.equal(data[id].alerts.danger,"silent");
+  assert.equal(data[id].alerts.breakout,"silent");
   await ctx.toggleTrend(id);
   assert.equal(data[id].enabled,false);
   data=[{...data[id],enabled:true},{...original[1],code:"SPY",enabled:false,archived:true}];

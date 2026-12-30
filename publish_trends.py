@@ -15,9 +15,9 @@ def snapshot(cache):
         if not re.fullmatch(r"(us|crypto|kr):[A-Z0-9.\-]{1,26}",key):
             continue
         x = item.get("signal")
-        if not x:
+        if not x or x.get("score") is None:
             continue
-        data[key] = {"score":int(x["score"]), "delta":int(x["delta"]),
+        data[key] = {"model":str(x.get("model") or "")[:24], "score":int(x["score"]), "delta":int(x["delta"]),
                      "time":int(x["asof"]), "groups":[None if g is None else int(g) for g in x["groups"]],
                      "partial":bool(item.get("missing")) or len(x["parts"])<sum(w>0 for w in x["signature"][1]),
                      "weights":[int(w) for w in x["signature"][1]]}
@@ -41,7 +41,7 @@ def main():
         prior = json.loads(base64.b64decode(obj["content"]))
         # Limit updates in the data branch to half-hour intervals unless coverage changes.
         if data==prior or (data.keys()==prior.keys() and all(
-                x["time"]//1800==prior[k]["time"]//1800 and
+                x["model"]==prior[k].get("model") and x["time"]//1800==prior[k]["time"]//1800 and
                 x["partial"]==prior[k]["partial"] and x["weights"]==prior[k]["weights"]
                 for k,x in data.items())):
             return
