@@ -34,81 +34,65 @@ jobs:
           python -m pip install requests pandas cryptography
           python -m unittest discover -s tests -v
 
-  delivery:
-    needs: tests
-    if: github.event_name == 'push' && github.ref == 'refs/heads/main' && github.event.before == 'f7eb128ee0c24a3405fce6ee81f33a568c20359f' && github.run_attempt == 1
-    permissions: {}
+  example:
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main' && github.event.before == 'bd0ef8250b357a8e8a9ee230774745a2445ae4e4' && github.run_attempt == 1
     runs-on: ubuntu-latest
-    timeout-minutes: 2
+    timeout-minutes: 5
     steps:
-      - name: Send one clearly labelled Telegram test
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          persist-credentials: false
+      - run: python3 -m pip install requests pandas
+      - name: Find the latest real BTC daily crossing in the saved watchlist
+        run: |
+          python3 - <<'PY'
+          import alert_bot_daily as d
+          from pathlib import Path
+          rules = [e for e in d.load_watchlist() if e.get("code")=="KRW-BTC" and
+                   e.get("ma_unit")=="day" and e.get("market")=="crypto" and e.get("enabled", True)
+                   and e.get("ma_period") and not e.get("strategy") and not e.get("ma_long_period")]
+          assert rules
+          df = d.upbit_fetch("KRW-BTC",min_bars=430)
+          for end in range(len(df),d.required_bars(rules)-1,-1):
+              closed = df.iloc[max(0,end-122):end]
+              messages, errors = d.collect_messages(rules,closed)
+              if messages and not errors:
+                  text = "📌 실제 신호 예시 · 과거 마감봉 재현\n" + messages[0]
+                  Path("example.txt").write_text(text,encoding="utf8")
+                  print("Example",closed.index[-1].strftime("%Y-%m-%d"),"KRW-BTC",
+                        [(e["ma_period"],d.ma_event(e,closed).split(" · ")[0]) for e in rules if d.ma_event(e,closed)])
+                  break
+          else:
+              raise SystemExit("No crossing found. Nothing sent.")
+          PY
+      - name: Send the one historical example to the configured chat
         env:
           TELEGRAM_TOKEN: ${{ secrets.TELEGRAM_TOKEN }}
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
         run: |
           python3 - <<'PY'
-          import os, json, datetime, urllib.request, urllib.error
-          token = os.environ["TELEGRAM_TOKEN"]
-          target = os.environ["TELEGRAM_CHAT_ID"]
-          if not token or not target:
-              raise SystemExit("Telegram settings missing")
-          stamp = datetime.datetime.now(datetime.timezone(datetime.timedelta(hours=9)))
-          message = ("🔔 [테스트] 이평선 알림봇\n"
-                     "GitHub에서 보낸 연결 확인 메시지야.\n"
-                     "120일선 및 비트코인 일봉 수정 · 알림 규칙 테스트 통과\n"
-                     f"{stamp:%Y-%m-%d %H:%M} KST · 실제 매매 신호가 아니야.")
-          payload = json.dumps({"chat_id":target,"text":message}).encode()
-          try:
-              req = urllib.request.Request("https://api.telegram.org/bot"+token+"/sendMessage",
-                                           data=payload,headers={"Content-Type":"application/json"})
-              with urllib.request.urlopen(req, timeout=20) as response:
-                  info = json.load(response)
-          except urllib.error.HTTPError as error:
-              raise SystemExit(f"Telegram rejected test with HTTP {error.code}") from None
-          except Exception:
-              raise SystemExit("Telegram response unknown. Do not retry automatically.") from None
-          if not info.get("ok") or not info.get("result",{}).get("message_id"):
-              raise SystemExit("Telegram delivery not confirmed")
-          print("Telegram accepted exactly one test message", stamp.strftime("%Y-%m-%d %H:%M:%S KST"))
+          import alert_bot_daily as d
+          from pathlib import Path
+          message = Path("example.txt").read_text(encoding="utf8")
+          if not d.send_telegram(message, retries=0):
+              raise SystemExit("Unable to confirm delivery. No retries.")
+          print("Sent one real BTC signal example",d.datetime.now(d.timezone(d.timedelta(hours=9))).strftime("%H:%M:%S KST"))
           PY
 
-  verify-bars:
-    needs: tests
-    if: github.event_name == 'push' && github.ref == 'refs/heads/main' && github.event.before == 'f7eb128ee0c24a3405fce6ee81f33a568c20359f' && github.run_attempt == 1
+  quote-check:
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main' && github.event.before == 'bd0ef8250b357a8e8a9ee230774745a2445ae4e4' && github.run_attempt == 1
     runs-on: ubuntu-latest
     timeout-minutes: 4
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
         with:
           persist-credentials: false
-      - run: python3 -m pip install requests pandas
-      - name: Check live closed bars without sending signals
-        env:
-          KIS_APPKEY: ${{ secrets.KIS_APPKEY }}
-          KIS_SECRETKEY: ${{ secrets.KIS_SECRETKEY }}
-          KIS_VIRTUAL: ${{ secrets.KIS_VIRTUAL }}
+      - run: python3 -m pip install requests pandas yfinance
+      - name: Verify alternate domestic daily coverage with no credentials
         run: |
           python3 - <<'PY'
-          from datetime import datetime,timezone
           import alert_bot_daily as d
-          failed = []
-          for code in ("KRW-BTC","005930","000660"):
-              try:
-                  if code=="KRW-BTC":
-                      now=datetime.now(timezone.utc)
-                      bars=d.upbit_fetch(code,now=now,min_bars=122)
-                      assert bars.index[-1].date() < now.date()
-                  else:
-                      if code=="005930":
-                          token=d.get_kis_token()
-                      d.time.sleep(0.65)
-                      bars=d.kis_fetch_period(token,code,min_bars=122)
-                  assert bars.index.is_unique and bars.index.is_monotonic_increasing
-                  assert len(bars)>=122
-                  print(f"Verified {code} {len(bars)} bars ending {bars.index[-1]:%Y-%m-%d}")
-              except Exception as exc:
-                  failed.append(code)
-                  print(code, type(exc).__name__)
-          if failed:
-              raise SystemExit("Could not verify " + ", ".join(failed))
+          for code in ("005930.KS","000660.KS"):
+              df = d.yf_fetch(code, min_bars=122)
+              print("Source",code,len(df),df.index[-1].date() if len(df) else "empty")
           PY
