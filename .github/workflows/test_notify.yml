@@ -1,0 +1,70 @@
+# 올릴 위치: .github/workflows/test_notify.yml
+# 처음 올리는 순간 테스트 알림 2건(소리 1, 무음 1)을 보냅니다.
+# 이후에는 GitHub > Actions > 테스트 알림 보내기 > Run workflow 로 다시 보낼 수 있습니다.
+# 저장된 점수와 알림 기록은 읽거나 바꾸지 않습니다.
+name: 테스트 알림 보내기
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - '.github/workflows/test_notify.yml'
+
+permissions:
+  contents: read
+
+jobs:
+  send:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1
+        with:
+          python-version: '3.11'
+      - name: Install the only dependency
+        run: python -m pip install 'requests>=2.32,<3'
+      - name: Send two labelled examples through the real alert code
+        env:
+          TELEGRAM_TOKEN: ${{ secrets.TELEGRAM_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+        run: |
+          python - <<'PY'
+          import time
+          from alert_bot_intraday import MarketData, empty_state
+          from trend_engine import advance
+
+          DAY = 86400
+          now = int(time.time())
+          entry = dict(market="kr", code="005930", name="[테스트] 삼성전자",
+                       profile="stock", strategy="trend", ma_unit="trend")
+          api = MarketData(empty_state())
+
+          def part(score, t, below=(), change3=0.0):
+              lines = (20, 60, 120)
+              return dict(score=score, t=t, periods=list(lines), below=list(below),
+                          above=[n for n in lines if n not in below],
+                          change=0.0, change3=change3, spike=False)
+
+          def send(text, silent=False):
+              return api.send(text + "\n🧪 연결 확인용 예시예요. 실제 시세가 아니에요.", silent=silent)
+
+          def example(before, after):
+              """Two made-up observations a day apart, kept in memory only."""
+              state, _ = advance(entry, before, {}, now - DAY, lambda *a, **k: True)
+              _, sent = advance(entry, after, state, now, send)
+              if sent != 1:
+                  raise SystemExit("테스트 알림이 만들어지지 않았어요.")
+
+          old = now - DAY
+          # 1) 소리 알림: 5분봉 급락
+          example({"5m": part(55, old), "day": part(62, old), "week": part(66, old)},
+                  {"5m": part(8, now, (20, 60, 120), -6.2), "day": part(62, old), "week": part(66, old)})
+          # 2) 무음 알림: 일봉 상향 돌파
+          example({"day": part(44, old, (20, 60)), "week": part(58, old)},
+                  {"day": part(67, now), "week": part(58, old)})
+          print("테스트 알림 2건 발송 완료")
+          PY
