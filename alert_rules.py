@@ -1,10 +1,13 @@
 """Shared closing-bar MA rules. No market, network or clock dependencies."""
-from math import isfinite
+from math import isfinite, tanh
 from dataclasses import dataclass
 from html import escape
 
 VOLUME_PERIOD = 20
 TREND_PERIODS = (20, 60, 120)
+# Each MA splits its budget equally between its two pairwise comparisons.
+MA_WEIGHTS = {20: 14, 60: 10, 120: 6}
+MA_PAIRS = ((20, 60), (20, 120), (60, 120))
 
 
 def minimum_bars(e):
@@ -187,37 +190,97 @@ def calc_rsi(df, period=14):
     return float(rsi) if isfinite(rsi) else None
 
 
-def signal_scores(kinds, alignment, ratio, rsi):
-    """Directional evidence in points. Neutral evidence is never redistributed."""
-    kinds = set(kinds)
-    buy = 30 if alignment == "정배열" else 0
-    sell = 30 if alignment == "역배열" else 0
-    valid_rsi = rsi is not None and isfinite(rsi) and 0 <= rsi <= 100
-    if valid_rsi:
-        if rsi >= 55:
-            buy += 10
-        elif rsi <= 45:
-            sell += 10
-
-    valid_volume = ratio is not None and isfinite(ratio) and ratio >= 0
-    # Only a directional event can earn a volume bonus, once per group.
-    directional = kinds == {"up"} or kinds == {"down"}
-    if directional:
-        points = 40
-        if valid_volume:
-            points += 20 if ratio >= 1.5 else 10 if ratio >= 1.0 else 0
-        if kinds == {"up"}:
-            buy += points
-        else:
-            sell += points
-    partial = (alignment not in ("정배열", "역배열", "혼조") or not valid_rsi
-               or (directional and not valid_volume))
-    return buy, sell, partial
+def prior_range(frame):
+    """Simple mean true range for the previous 14 finished bars, excluding this bar."""
+    if len(frame) < 16:
+        return None
+    bars = frame.iloc[-16:-1]
+    previous = bars["close"].iloc[:-1].to_numpy()
+    high = bars["high"].iloc[1:].to_numpy()
+    low = bars["low"].iloc[1:].to_numpy()
+    ranges = []
+    for h, l, c in zip(high, low, previous):
+        if not all(map(isfinite, (h, l, c))) or h < l:
+            return None
+        ranges.append(max(h, c) - min(l, c))
+    result = sum(ranges) / 14
+    return result if result > 0 and isfinite(result) else None
 
 
-def score_line(kinds, alignment, ratio, rsi):
-    buy, sell, partial = signal_scores(kinds, alignment, ratio, rsi)
-    return f"🟢 매수 {buy}점  │  🔴 매도 {sell}점" + (" · 일부" if partial else "")
+def averages(close):
+    values = {}
+    for n in TREND_PERIODS:
+        if len(close) >= n:
+            value = close.iloc[-n:].mean(skipna=False)
+            if isfinite(value):
+                values[n] = value
+    return values
+
+
+def order_text(close):
+    values = averages(close)
+    if len(values) != 3:
+        return ""
+    order = sorted(values, key=values.get, reverse=True)
+    result = str(order[0])
+    for left, right in zip(order, order[1:]):
+        result += ("=" if values[left] == values[right] else ">") + str(right)
+    return result
+
+
+def alignment_parts(values, scale):
+    """20/60, 20/120 and 60/120 earn up to 12, 10 and 8 signed points."""
+    parts = {}
+    for a, b in MA_PAIRS:
+        key = f"ma{a}_{b}"
+        parts[key] = None
+        if a in values and b in values and scale is not None and scale > 0:
+            weight = (MA_WEIGHTS[a] + MA_WEIGHTS[b]) / 2
+            parts[key] = weight * tanh((values[a] - values[b]) / (2 * scale))
+    return parts
+
+
+def score_parts(frame, gap, ratio, rsi, *, show_trend=True, gap_scale=1.0):
+    """Signed contributions. None marks missing inputs, zero means neutral evidence."""
+    scale = prior_range(frame)
+    close = frame["close"]
+    last = frame.iloc[-1]
+    parts = dict.fromkeys(("breakout", "position", "slope", "volume", "rsi"))
+    if gap == 0:
+        # Nondirectional events don't receive direction or volume points.
+        parts["breakout"] = parts["volume"] = 0.0
+    elif gap is not None and isfinite(gap) and scale is not None:
+        strength = tanh(gap / (gap_scale * scale))
+        parts["breakout"] = 25 * strength
+        if ratio is not None and isfinite(ratio) and ratio >= 0:
+            parts["volume"] = 15 * strength * min(1.0, ratio / 2)
+
+    high, low, price = last["high"], last["low"], last["close"]
+    if all(map(isfinite, (high, low, price))) and low <= price <= high:
+        span = max(high - low, (scale or 0) / 4)
+        parts["position"] = 10 * (2 * price - high - low) / span if span else 0.0
+
+    means = averages(close) if show_trend else {}
+    parts.update(alignment_parts(means, scale))
+    if scale is not None and 20 in means and len(close) >= 25:
+        earlier = close.iloc[-25:-5].mean(skipna=False)
+        if isfinite(earlier):
+            parts["slope"] = 10 * tanh((means[20] - earlier) / scale)
+    if rsi is not None and isfinite(rsi) and 0 <= rsi <= 100:
+        parts["rsi"] = 10 * max(-1.0, min(1.0, (rsi - 50) / 30))
+    return parts
+
+
+def signal_scores(parts):
+    values = [v for v in parts.values() if v is not None and isfinite(v)]
+    buy = sum(max(0.0, v) for v in values)
+    sell = sum(max(0.0, -v) for v in values)
+    return round(buy, 1), round(sell, 1), len(values) != len(parts)
+
+
+def score_line(parts):
+    buy, sell, partial = signal_scores(parts)
+    return f"🟢 매수 {buy:.1f}점  │  🔴 매도 {sell:.1f}점" + (" · 일부" if partial else "")
 
 
 def context_summary(kinds, alignment, ratio=None, rsi=None):
@@ -267,7 +330,7 @@ def context_summary(kinds, alignment, ratio=None, rsi=None):
     return lead
 
 
-def indicator_context(signal, frame):
+def indicator_context(signal, frame, gap):
     if "BB" in signal:
         kind = "band"
     elif "골든" in signal or "상향" in signal:
@@ -277,18 +340,24 @@ def indicator_context(signal, frame):
     else:
         kind = "unknown"
     ratio = volume_ratio(frame["volume"], len(frame) - 1)
-    args = ([kind], trend(frame["close"]), ratio, calc_rsi(frame))
-    return score_line(*args), context_summary(*args)
+    rsi = calc_rsi(frame)
+    width = 0.1 if "MACD" in signal else 0.25 if "크로스" in signal else 1.0
+    parts = score_parts(frame, gap if kind in ("up", "down") else 0, ratio, rsi, gap_scale=width)
+    return score_line(parts), context_summary([kind], trend(frame["close"]), ratio, rsi)
 
 
-def ma_context(batch, alignment, rsi):
+def ma_context(batch, alignment, rsi, frame):
     kinds = {"상향 돌파":"up", "하향 이탈":"down", "근접":"near"}
     directions = ["touch" if e.close == e.average else kinds[e.signal] for e in batch]
     # Confirmation can use the prior bar's volume. Never mix different measurement times.
     samples = {(event.confirmed, event.volume) for event in batch}
     ratio = batch[0].volume if len(samples) == 1 else None
-    args = (directions, alignment, ratio, rsi)
-    return score_line(*args), context_summary(*args)
+    # A group of identical-direction signals receives just one distance contribution.
+    gap = 0
+    if set(directions) in ({"up"}, {"down"}):
+        gap = max((e.close - e.average for e in batch), key=abs)
+    parts = score_parts(frame, gap, ratio, rsi, show_trend=alignment is not None)
+    return score_line(parts), context_summary(directions, alignment, ratio, rsi)
 
 
 def telegram_payload(chat, text):
@@ -311,8 +380,9 @@ def caption(entry, unit_label, stamp):
     return " · ".join(([code] if symbol(entry) != code else []) + [unit_label, stamp])
 
 
-def ma_messages(events, unit_label, stamp, extras="", rsi=None):
+def ma_messages(events, unit_label, stamp, frame, extras=""):
     """Group the signals for one asset and closed candle without repeating shared metrics."""
+    rsi = calc_rsi(frame)
     groups = {}
     for idx, (entry, event, alignment) in enumerate(events):
         key = (None if entry.get("merge_ma", True) else idx, entry.get("show_trend", True))
@@ -335,7 +405,7 @@ def ma_messages(events, unit_label, stamp, extras="", rsi=None):
                 title = f"📊 {symbol(entry)} · 이평선 신호 {len(batch)}개"
             if unit not in ("day", "week", "month"):
                 title = title.replace(" · ", f" · {unit_label} ", 1)
-            score, summary = ma_context(batch, alignment if show else None, rsi)
+            score, summary = ma_context(batch, alignment if show else None, rsi, frame)
             lines = [title, score, f"종가  {money(entry, first.close)}"]
             for event in batch:
                 line = f"{event.label(unit)}  {money(entry, event.average)}"
@@ -357,7 +427,7 @@ def ma_messages(events, unit_label, stamp, extras="", rsi=None):
                     lines.append("💡 각 수치는 종가와 이평선의 차이예요.")
             stats = list(dict.fromkeys(item.volume_text() for item in batch if item.volume_text()))
             if show and alignment != "이력 부족":
-                stats.append(alignment)
+                stats.append(f"{alignment} {order_text(frame['close'])}")
             if stats:
                 lines.append("  ·  ".join(stats))
             if extras:

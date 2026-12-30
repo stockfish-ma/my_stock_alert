@@ -480,7 +480,15 @@ def check_entry(entry, df, market, code, name):
     if not sig:
         return None
     icon, label = sig.split(" ", 1)
-    score, summary = indicator_context(sig, df)
+    if unit == "price":
+        gap = info["close"] - info["target"]
+    elif strategy == "macd":
+        gap = info["hist"]
+    elif strategy == "bb":
+        gap = 0.0
+    else:
+        gap = info["short_ma"] - info["long_ma"]
+    score, summary = indicator_context(sig, df, gap)
     return "\n".join(filter(None, [
         f"{icon} {symbol(entry)} · {label}", score,
         f"종가  {money(entry, info['close'])}", detail,
@@ -610,8 +618,8 @@ def collect_messages(rules, frame):
         elif msg not in messages:
             messages.append(msg)
     if events:
-        messages.extend(ma_messages(events, UNIT_LABELS[unit], frame_date(frame),
-                                    build_extras_text(frame, include_volume=False), rsi=calc_rsi(frame)))
+        messages.extend(ma_messages(events, UNIT_LABELS[unit], frame_date(frame), frame,
+                                    build_extras_text(frame, include_volume=False)))
     return messages, insufficient
 
 

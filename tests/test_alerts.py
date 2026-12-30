@@ -10,7 +10,7 @@ except ModuleNotFoundError:
     sys.modules["requests"] = Mock()
 import alert_bot_daily as daily
 import alert_bot_intraday as intra
-from alert_rules import ma_event, trend, telegram_payload, money, context_summary, ma_context, MAEvent, signal_scores, score_line
+from alert_rules import ma_event, trend, telegram_payload, money, context_summary, ma_context, MAEvent, signal_scores, score_line, prior_range, alignment_parts, averages, order_text, score_parts
 
 UTC = timezone.utc
 NOW = datetime(2026,12,30,0,17,tzinfo=UTC)
@@ -175,7 +175,7 @@ class Daily(unittest.TestCase):
         messages,errors = daily.collect_messages([e],frame([100]*120+[99,101]))
         self.assertFalse(errors)
         lines = messages[0].splitlines()
-        self.assertEqual(lines.pop(1),"🟢 매수 60점  │  🔴 매도 0점")
+        self.assertEqual(lines.pop(1),"🟢 매수 38.1점  │  🔴 매도 0.0점")
         self.assertEqual(lines[:3],["🟢 비트코인 · 20일선 상향 돌파","종가  101원","20일선  100원"])
         self.assertIn("1.00% 위",lines[3])
         self.assertIn("거래량 1.00배",lines[4])
@@ -186,7 +186,7 @@ class Daily(unittest.TestCase):
         html = telegram_payload("demo",messages[0])["text"]
         self.assertTrue(html.startswith("<b>"+lines[0]+"</b>"))
         self.assertIn("<blockquote>",html)
-        self.assertIn("<b>🟢 매수 60점  │  🔴 매도 0점</b>",html)
+        self.assertIn("<b>🟢 매수 38.1점  │  🔴 매도 0.0점</b>",html)
         self.assertIn("종가  <b>101원</b>",html)
 
     def test_merged_lines_not_repeated(self):
@@ -223,7 +223,7 @@ class Daily(unittest.TestCase):
             self.assertIn("💡",msgs[0])
             self.assertIn("📌",msgs[0])
         msg = intra.format_message(dict(BASE,ma_unit="hour"),"macd",(12,26,9),
-                                   dict(signal="🟡 MACD 골든크로스",end=NOW.timestamp(),close=105,detail="MACD"),prices)
+                                   dict(signal="🟡 MACD 골든크로스",end=NOW.timestamp(),close=105,detail="MACD",score_gap=0.02),prices)
         self.assertIn("시간봉 MACD 골든크로스",msg)
         self.assertIn("KST",msg)
 
@@ -266,38 +266,95 @@ class Daily(unittest.TestCase):
     def test_grouped_summary_has_no_conflicting_claims(self):
         up=MAEvent(20,"상향 돌파",98,100,0.69,False)
         down=MAEvent(60,"하향 이탈",103,100,1.55,True)
-        score, text = ma_context([up,down],"정배열",None)
+        score, text = ma_context([up,down],"정배열",None,self.regular_bars())
         self.assertIn("일부",score)
         self.assertIn("달라요",text)
         self.assertNotIn("거래량",text)
-        self.assertIn("닿아",ma_context([MAEvent(20,"상향 돌파",100,100,None,False)],"역배열",None)[1])
+        self.assertIn("닿아",ma_context([MAEvent(20,"상향 돌파",100,100,None,False)],"역배열",None,self.regular_bars())[1])
         for kind in ("near","touch","band","up","down"):
             for alignment in ("정배열","역배열","혼조",None):
                 part = context_summary([kind],alignment,0.69,52.1)
                 self.assertTrue(1 <= len(part.splitlines()) <= 2)
                 self.assertNotIn("매수하세요",part)
 
-    def test_score_weights_and_neutral_points(self):
-        self.assertEqual(signal_scores(["up"],"역배열",0.69,52.1),(40,30,False))
-        self.assertEqual(signal_scores(["down"],"정배열",0.69,47.9),(30,40,False))
-        self.assertEqual(signal_scores(["up"],"정배열",1.5,55),(100,0,False))
-        self.assertEqual(signal_scores(["down"],"역배열",1.5,45),(0,100,False))
-        self.assertEqual(signal_scores(["down"],"혼조",1,50),(0,50,False))
-        self.assertEqual(signal_scores(["up"]*3,"혼조",1.499,50),(50,0,False))
-        self.assertEqual(signal_scores(["up"],"혼조",0.999,50),(40,0,False))
+    @staticmethod
+    def regular_bars():
+        df = frame([100.0]*130)
+        df["high"],df["low"]=101.0,99.0
+        return df
+
+    def test_all_six_arrangements_at_wide_spacing(self):
+        budgets = {
+            (20,60,120):(30,0), (20,120,60):(22,8), (60,20,120):(18,12),
+            (60,120,20):(8,22), (120,20,60):(12,18), (120,60,20):(0,30)
+        }
+        for order, expected in budgets.items():
+            values=dict(zip(order,(300.0,200.0,100.0)))
+            self.assertEqual(signal_scores(alignment_parts(values,1)), (*expected,False))
+            x,y,z = (values[i] for i in (20,60,120))
+            close=pd.Series([(120*z-60*y)/60]*60+[(60*y-20*x)/40]*40+[x]*20)
+            self.assertEqual(order_text(close),">".join(map(str,order)))
+            self.assertEqual(signal_scores(alignment_parts(averages(close),1)),(*expected,False))
+
+    def test_rank_ties_and_tiny_crossings(self):
+        self.assertEqual(order_text(pd.Series([99]*120)),"20=60=120")
+        for difference in (0,0.0001,-0.0001):
+            p=alignment_parts({20:100+difference,60:100,120:100},1)
+            self.assertLess(sum(abs(v) for v in p.values()),0.002)
+        p=alignment_parts({20:104,60:102,120:100},2)
+        self.assertAlmostEqual(p["ma20_60"]/p["ma60_120"],1.5)
+        self.assertTrue(0 < sum(p.values()) < 30)
+
+    def test_smooth_distance_volume_and_rsi(self):
+        df=self.regular_bars()
+        self.assertEqual(prior_range(df),2)
+        tiny=score_parts(df,0.1,1.49,54.99)
+        large=score_parts(df,3,1.49,54.99)
+        self.assertLess(tiny["breakout"],large["breakout"])
+        for ratio in (1.0,1.5):
+            low=score_parts(df,3,ratio-.01,54.99)
+            high=score_parts(df,3,ratio,55)
+            self.assertTrue(0<high["volume"]-low["volume"]<0.1)
+            self.assertTrue(0<high["rsi"]-low["rsi"]<0.01)
+        self.assertEqual(signal_scores(score_parts(df,0,10,50)),(0,0,False))
+        self.assertEqual(signal_scores(score_parts(df,2,1,60))[0],
+                         signal_scores(score_parts(df,-2,1,40))[1])
+        self.assertLess(score_parts(df*2,1,1,50)["breakout"],score_parts(df,1,1,50)["breakout"])
+        self.assertEqual(signal_scores(score_parts(df*10,10,1,50)),signal_scores(score_parts(df,1,1,50)))
 
     def test_neutral_mixed_or_missing_inputs(self):
-        for kinds in (["near"],["band"],["touch"],["up","down"],["up","near"]):
-            self.assertEqual(signal_scores(kinds,"혼조",3.0,50),(0,0,False))
-        self.assertEqual(signal_scores(["up"],"이력 부족",None,None),(40,0,True))
-        self.assertEqual(signal_scores(["down"],None,float("nan"),float("nan")),(0,40,True))
-        self.assertEqual(signal_scores(["near"],"정배열",3.0,50),(30,0,False))
-        self.assertIn("일부",score_line(["up"],None,1.8,50))
+        df=self.regular_bars()
+        for gap in (0, 0.1, -1.2, 2, 500):
+            for ratio in (0.0,0.99,1.5,5.0):
+                for rsi in (0,49.9,75,100):
+                    values=score_parts(df,gap,ratio,rsi)
+                    buy,sell,partial=signal_scores(values)
+                    self.assertFalse(partial)
+                    self.assertTrue(0<=buy<=100 and 0<=sell<=100)
+                    self.assertLessEqual(buy+sell,100.1)
+        self.assertIn("일부",score_line(score_parts(df.iloc[-15:],1,None,None)))
+        self.assertIn("일부",score_line(score_parts(df,1,1.8,50,show_trend=False)))
+        self.assertIsNone(prior_range(frame([100]*120)))
+        self.assertEqual(signal_scores(score_parts(frame([100]*120),1,1,50)),(0,0,True))
+        missing=score_parts(df.iloc[-70:],0,1.5,50)
+        self.assertIsNone(missing["ma60_120"])
+        self.assertEqual(missing["ma20_60"],0)
+
+    def test_score_mixed_and_confirmed(self):
+        df=self.regular_bars()
+        up=MAEvent(20,"상향 돌파",98,100,1.5,False)
+        down=MAEvent(60,"하향 이탈",101,100,1.5,False)
+        self.assertIn("매수 0.0점",ma_context([up,down],"혼조",50,df)[0])
+        self.assertEqual(ma_context([up,up],"혼조",50,df),ma_context([up],"혼조",50,df))
+        df.iloc[-1,df.columns.get_loc("close")]=100.75
+        self.assertEqual(prior_range(df),2)
+        self.assertAlmostEqual(score_parts(df,1,1,50)["position"],7.5)
+        self.assertGreater(score_parts(df,1,1,50)["slope"],0)
 
     def test_score_same_daily_and_intraday(self):
         df=frame([100]*120+[95,105], [10]*121+[15])
         want=daily.collect_messages([BASE],df)[0][0].splitlines()[1]
-        self.assertEqual(want,"🟢 매수 70점  │  🔴 매도 0점")
+        self.assertEqual(want,"🟢 매수 41.8점  │  🔴 매도 0.0점")
         e=dict(BASE,ma_unit="5m")
         rows=[[int(NOW.timestamp())-300*(len(df)-i),*r] for i,r in enumerate(df[["open","high","low","close","volume"]].values)]
         state=intra.empty_state()
