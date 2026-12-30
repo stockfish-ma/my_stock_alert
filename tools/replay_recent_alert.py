@@ -74,11 +74,15 @@ def steps(market, cal, now, days):
                 yield datetime.fromtimestamp(t + 120, UTC), session
 
 
-def replay(entry, api, now, cal, days):
+def load(entry, api, now, cal, days):
     market, code = entry["market"], entry["code"]
-    weights, _ = config(entry)
-    frames = slow_frames(market, code, now, days)
-    fast = fast_rows(api, market, code, now, cal, days)
+    return slow_frames(market, code, now, days), fast_rows(api, market, code, now, cal, days)
+
+
+def replay(entry, data, now, cal, days, advance=advance):
+    market, code = entry["market"], entry["code"]
+    config(entry)
+    frames, fast = data
     ends = {u: [r[0] for r in rows] for u, rows in fast.items()}
     parts, checked, state, cursors, alerts, count = {}, {}, {}, None, [], 0
     for at, session in steps(market, cal, now, days):
@@ -115,6 +119,37 @@ def replay(entry, api, now, cal, days):
     return alerts, state, count
 
 
+def lower_repeat_limited():
+    """What if a weaker repeat also waited 24 hours, as an equal one already does?"""
+    import types
+    import trend_engine
+    source = Path(trend_engine.__file__).read_text(encoding="utf-8")
+    condition = 'rank==last["rank"] and'
+    assert source.count(condition) == 1
+    module = types.ModuleType("trend_engine_variant")
+    exec(compile(source.replace(condition, ""), "variant", "exec"), module.__dict__)
+    return module.advance
+
+
+def old_rule_events(watch, entry, frame, cal, now, days):
+    """Crossings that the archived one-line daily rules would have reported."""
+    from alert_rules import ma_event
+    same = [e for e in watch if e.get("archived") and e["market"] == entry["market"] and e["code"] == entry["code"]]
+    out = []
+    for at, _ in steps("kr" if entry["market"] == "us" else entry["market"], cal, now, days):
+        if entry["market"] == "crypto" and at.strftime("%H%M") != "0002":
+            continue
+        target, end = feed.closed_periods(at, entry["market"], cal)["day"]
+        past = frame[[ix.date() <= target for ix in frame.index]]
+        if past.index[-1].date() != target:
+            continue
+        for e in same:
+            event = ma_event(e, past)
+            if event:
+                out.append((int(at.timestamp()), e["ma_period"], event.signal))
+    return out
+
+
 def stamp(ts):
     return datetime.fromtimestamp(ts, KST).strftime("%m/%d %H:%M")
 
@@ -122,17 +157,36 @@ def stamp(ts):
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--days", type=int, default=30)
+    parser.add_argument("--now", help="fixed ISO time, to reproduce a preview")
     parser.add_argument("--send", nargs="*", default=[], help="alert ids shown by a preview")
+    parser.add_argument("--analyse", action="store_true", help="compare with old rules and a stricter limit")
     args = parser.parse_args()
     import exchange_calendars as xc
-    now = bot.now_utc()
+    now = datetime.fromisoformat(args.now) if args.now else bot.now_utc()
+    watch = bot.load_watchlist()
+    variant = lower_repeat_limited() if args.analyse else None
     api = bot.MarketData(bot.empty_state())
     calendars = {"kr": xc.get_calendar("XKRX"), "us": xc.get_calendar("XNYS"), "crypto": None}
     found, failed = [], []
-    for entry in profiles(bot.load_watchlist()):
+    for entry in profiles(watch):
+        cal = calendars[entry["market"]]
         key = entry["market"] + ":" + entry["code"]
         try:
-            alerts, state, count = replay(entry, api, now, calendars[entry["market"]], args.days)
+            data = load(entry, api, now, cal, args.days)
+            alerts, state, count = replay(entry, data, now, cal, args.days)
+            if args.analyse:
+                fewer, _, _ = replay(entry, data, now, cal, args.days, variant)
+                loud = [sum(not a["silent"] for a in x) for x in (alerts, fewer)]
+                print(f"-- {key} 반복 제한 비교: {len(alerts)}건(소리 {loud[0]}) -> {len(fewer)}건(소리 {loud[1]})")
+                told = {}
+                for a in alerts:
+                    told[a["ts"]] = a["text"].splitlines()[-1]
+                for ts, line, signal in old_rule_events(watch, entry, data[0]["day"], cal, now, args.days):
+                    word = "상향 돌파" if "상향" in signal else "하향 이탈"
+                    note = told.get(ts, "")
+                    hit = any(word in part and str(line) in part.replace("일선", "·").split(word)[0].split("·")
+                              for part in note.replace("💡 ", "").split(" · "))
+                    print(f"   기존 규칙 {stamp(ts)} {line}일선 {signal} -> {'새 엔진도 알림' if hit else '새 엔진은 알림 없음'}")
         except Exception as exc:
             failed.append(key)
             print(f"== {key} 재현 실패 {type(exc).__name__}: {str(exc)[:120]}")
@@ -151,15 +205,17 @@ def main():
         print(stamp(a["ts"]), "무음" if a["silent"] else "소리", lines[0], "|", lines[-1])
     if failed:
         print("\n실패:", failed)
-    for wanted in args.send:
+    chosen = []
+    for wanted in dict.fromkeys(args.send):
         match = [a for a in found if a["id"] == wanted]
         if len(match) != 1:
-            raise SystemExit(f"찾을 수 없는 알림: {wanted}")
-        a = match[0]
+            raise SystemExit(f"찾을 수 없는 알림: {wanted}")  # Nothing has been sent yet.
+        chosen += match
+    for a in chosen:
         text = a["text"] + f"\n🔁 다시 보기 · 실제 시세로 재현한 {stamp(a['ts'])} 신호"
         if not api.send(text, silent=a["silent"]):
             raise SystemExit("텔레그램 발송 실패")
-        print("발송 완료", wanted)
+        print(f"\n발송 완료 [{a['id']}] {'무음' if a['silent'] else '소리'}\n{text}")
 
 
 if __name__ == "__main__":
