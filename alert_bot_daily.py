@@ -19,7 +19,8 @@ import json
 import time
 import requests
 import pandas as pd
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
+from alert_rules import minimum_bars, ma_event, trend, ma_messages
 from pathlib import Path
 
 # ==================== 설정 ====================
@@ -98,17 +99,18 @@ def get_kis_token():
     return r.json()["access_token"]
 
 
-def kis_fetch_period(token, code, period="D", min_bars=70):
+def kis_fetch_period(token, code, period="D", min_bars=121):
     """KIS 일/주/월봉 시세. 페이지네이션으로 min_bars 이상 받음."""
     if not token:
         return pd.DataFrame()
 
-    all_rows = []
-    end_date = datetime.now().strftime("%Y%m%d")
-    start_date_obj = datetime.now() - timedelta(days=min_bars * 2)
-
-    for page in range(5):  # 최대 5페이지 (= 약 500일)
-        start_date = start_date_obj.strftime("%Y%m%d")
+    # Count distinct, usable bars across KIS pages (at most 100 per page).
+    rows = {}
+    end = datetime.now(timezone(timedelta(hours=9))).date()
+    days = {"D": 210, "W": 800, "M": 3300}[period]
+    for page in range(max(5, (min_bars + 99) // 100 + 2)):
+        start_date = (end - timedelta(days=days)).strftime("%Y%m%d")
+        end_date = end.strftime("%Y%m%d")
         url = f"{KIS_DOMAIN}/uapi/domestic-stock/v1/quotations/inquire-daily-itemchartprice"
         headers = {
             "authorization": f"Bearer {token}",
@@ -126,49 +128,39 @@ def kis_fetch_period(token, code, period="D", min_bars=70):
         }
         for retry in range(3):
             try:
-                r = requests.get(url, headers=headers, params=params, timeout=10)
-                if r.ok:
+                r = requests.get(url, headers=headers, params=params, timeout=12)
+                data = r.json() if r.ok else {}
+                if r.ok and str(data.get("rt_cd", "0")) == "0":
                     break
-            except Exception:
+            except (requests.RequestException, ValueError):
                 pass
-            time.sleep(1)
+            time.sleep(1 + retry)
         else:
-            break
+            raise RuntimeError("KIS 시세 조회 실패")
 
-        data = r.json()
-        items = data.get("output2", [])
-        if not items:
+        dates = []
+        for it in data.get("output2") or []:
+            try:
+                date = datetime.strptime(it["stck_bsop_date"], "%Y%m%d").date()
+                if date > end:
+                    continue
+                dates.append(date)
+                rows[date] = [float(it[k]) for k in
+                              ("stck_oprc", "stck_hgpr", "stck_lwpr", "stck_clpr", "acml_vol")]
+            except (TypeError, ValueError, KeyError):
+                continue
+        if len(rows) >= min_bars or not dates:
             break
-        all_rows.extend(items)
-        if len(all_rows) >= min_bars:
-            break
-        # 다음 페이지 (이전 기간)
-        last_date = items[-1].get("stck_bsop_date")
-        if not last_date:
-            break
-        end_date = (datetime.strptime(last_date, "%Y%m%d") - timedelta(days=1)).strftime("%Y%m%d")
-        start_date_obj = datetime.strptime(end_date, "%Y%m%d") - timedelta(days=min_bars * 2)
-        time.sleep(0.3)
+        end = min(dates) - timedelta(days=1)
+        time.sleep(0.6)
+    return price_frame(rows)
 
-    if not all_rows:
-        return pd.DataFrame()
 
-    rows = []
-    for it in all_rows:
-        try:
-            rows.append({
-                "date": pd.to_datetime(it["stck_bsop_date"]),
-                "open": float(it["stck_oprc"]),
-                "high": float(it["stck_hgpr"]),
-                "low": float(it["stck_lwpr"]),
-                "close": float(it["stck_clpr"]),
-                "volume": float(it["acml_vol"]),
-            })
-        except (KeyError, ValueError):
-            continue
-    df = pd.DataFrame(rows).drop_duplicates(subset=["date"]).sort_values("date")
-    df = df.set_index("date")
-    return df
+def price_frame(rows):
+    df = pd.DataFrame.from_dict(rows, orient="index", columns=["open","high","low","close","volume"])
+    df.index = pd.to_datetime(df.index)
+    df.index.name = "date"
+    return df.dropna().sort_index()
 
 
 # ==================== yfinance (미국주식) ====================
@@ -185,6 +177,8 @@ def yf_fetch(ticker, period_unit="day", min_bars=70):
     period_map = {UNIT_DAY: "2y", UNIT_WEEK: "5y", UNIT_MONTH: "10y"}
     interval = interval_map.get(period_unit, "1d")
     period = period_map.get(period_unit, "2y")
+    if min_bars > {"day": 470, "week": 245, "month": 115}.get(period_unit, 470):
+        period = "max"
 
     try:
         df = yf.download(ticker, period=period, interval=interval,
@@ -206,33 +200,39 @@ def yf_fetch(ticker, period_unit="day", min_bars=70):
 
 # ==================== Upbit (코인) ====================
 
-def upbit_fetch(market_code, period_unit="day"):
-    """Upbit 일/주/월봉."""
-    period_map = {UNIT_DAY: "days", UNIT_WEEK: "weeks", UNIT_MONTH: "months"}
-    period = period_map.get(period_unit, "days")
-    url = f"{UPBIT_DOMAIN}/candles/{period}"
-    try:
-        r = requests.get(url, params={"market": market_code, "count": 100}, timeout=10)
-        if not r.ok:
-            return pd.DataFrame()
+def upbit_fetch(market_code, period_unit="day", min_bars=121, now=None):
+    """Exclude the current UTC day, ISO week or month even if an API returns it."""
+    period = {UNIT_DAY: "days", UNIT_WEEK: "weeks", UNIT_MONTH: "months"}[period_unit]
+    cutoff = (now or datetime.now(timezone.utc)).astimezone(timezone.utc).replace(
+        hour=0, minute=0, second=0, microsecond=0)
+    if period_unit == UNIT_WEEK:
+        cutoff -= timedelta(days=cutoff.weekday())
+    elif period_unit == UNIT_MONTH:
+        cutoff = cutoff.replace(day=1)
+    rows = {}
+    cursor = cutoff
+    for _ in range((min_bars + 199) // 200 + 2):
+        params = {"market": market_code, "count": min(200, min_bars - len(rows) + 1),
+                  "to": cursor.strftime("%Y-%m-%dT%H:%M:%SZ")}
+        r = requests.get(f"{UPBIT_DOMAIN}/candles/{period}", params=params, timeout=12)
+        r.raise_for_status()
         items = r.json()
-        if not items:
-            return pd.DataFrame()
-        rows = []
+        if not isinstance(items, list):
+            raise ValueError("Upbit data")
+        previous = cursor
         for it in items:
-            rows.append({
-                "date": pd.to_datetime(it["candle_date_time_kst"]),
-                "open": float(it["opening_price"]),
-                "high": float(it["high_price"]),
-                "low": float(it["low_price"]),
-                "close": float(it["trade_price"]),
-                "volume": float(it["candle_acc_trade_volume"]),
-            })
-        df = pd.DataFrame(rows).sort_values("date").set_index("date")
-        return df
-    except Exception as e:
-        log(f"Upbit fetch 에러 {market_code}: {e}")
-        return pd.DataFrame()
+            dt = datetime.fromisoformat(it["candle_date_time_utc"]).replace(tzinfo=timezone.utc)
+            if dt >= previous:
+                continue
+            cursor = min(cursor, dt)
+            # Keep the original Korean start date in the alert.
+            rows[dt.astimezone(timezone(timedelta(hours=9))).replace(tzinfo=None)] = [
+                float(it[k]) for k in ("opening_price", "high_price", "low_price",
+                                      "trade_price", "candle_acc_trade_volume")]
+        if cursor == previous or len(rows) >= min_bars:
+            break
+        time.sleep(0.15)
+    return price_frame(rows)
 
 
 # ==================== 신호 검출 ====================
@@ -279,18 +279,18 @@ def calc_52w_position(df):
     return float((cur - low) / band * 100)
 
 
-def build_extras_text(df):
+def build_extras_text(df, include_volume=True):
     """RSI/거래량배수/52주 위치 정보 텍스트 생성. 모두 없으면 빈 문자열."""
     parts = []
     rsi = calc_rsi(df, 14)
     if rsi is not None:
         parts.append(f"  • RSI(14): {rsi:.1f}")
     volr = calc_volume_ratio(df, 20)
-    if volr is not None:
+    if include_volume and volr is not None:
         parts.append(f"  • 거래량 배수: {volr:.2f}x")
     pos = calc_52w_position(df)
     if pos is not None:
-        parts.append(f"  • 52주 위치: {pos:.1f}%")
+        parts.append(f"  • 최근 {min(250, len(df))}봉 위치: {pos:.1f}%")
     if not parts:
         return ""
     return "\n\n📊 부가 정보:\n" + "\n".join(parts)
@@ -430,15 +430,15 @@ def format_price(market, price):
     return str(price)
 
 
-def fetch_data(market, code, unit, token=None):
+def fetch_data(market, code, unit, token=None, min_bars=121):
     """마켓별 데이터 fetch."""
     if market == MARKET_KR:
         period_map = {UNIT_DAY: "D", UNIT_WEEK: "W", UNIT_MONTH: "M"}
-        return kis_fetch_period(token, code, period=period_map.get(unit, "D"))
+        return kis_fetch_period(token, code, period=period_map.get(unit, "D"), min_bars=min_bars)
     if market == MARKET_US:
-        return yf_fetch(code, period_unit=unit)
+        return yf_fetch(code, period_unit=unit, min_bars=min_bars)
     if market == MARKET_CRYPTO:
-        return upbit_fetch(code, period_unit=unit)
+        return upbit_fetch(code, period_unit=unit, min_bars=min_bars)
     return pd.DataFrame()
 
 
@@ -504,17 +504,7 @@ def check_entry(entry, df, market, code, name):
     if short_p is None:
         return None
     if long_p is None:
-        # 단순 이평선
-        sig, info = check_breakout(df, short_p)
-        if not sig:
-            return None
-        return (f"{sig} {badge}\n\n"
-                f"종목: {name} ({code})\n"
-                f"봉단위: {unit_label}\n"
-                f"이평선 {short_p}\n"
-                f"종가: {format_price(market, info['close'])}\n"
-                f"이평선: {format_price(market, info['ma'])}"
-                f"{build_extras_text(df)}")
+        return ma_event(entry, df)
     # 크로스
     sig, info = check_cross(df, short_p, long_p)
     if not sig:
@@ -564,56 +554,83 @@ def main():
     # 마켓별 필터 + 일/주/월봉만
     entries = [e for e in watchlist
                   if e.get("market") == target_market
-                  and e.get("ma_unit") in (UNIT_DAY, UNIT_WEEK, UNIT_MONTH, "price")]
+                  and e.get("enabled", True) and e.get("ma_unit") in (UNIT_DAY, UNIT_WEEK, UNIT_MONTH, "price")]
     log(f"검사 대상: {len(entries)}개 신호")
     if not entries:
         return
 
-    # KIS 토큰 (한국주식만 필요)
     token = None
     if target_market == MARKET_KR:
         try:
             token = get_kis_token()
-            log("KIS 토큰 발급 OK")
-        except Exception as e:
-            log(f"KIS 토큰 발급 실패: {e}")
-            return
+            if not token:
+                raise RuntimeError("KIS secrets missing")
+        except Exception as exc:
+            log(f"KIS 토큰 발급 실패 ({type(exc).__name__})")
+            return 1
 
-    # 종목별로 그룹화 (같은 종목 같은 봉단위 데이터 한 번만 fetch)
-    df_cache = {}  # (market, code, unit) → DataFrame
-    alert_count = 0
-
-    for entry in entries:
-        market = entry["market"]
-        code = entry["code"]
-        name = entry.get("name", code)
-        unit = entry.get("ma_unit", UNIT_DAY)
-
-        # 가격 알림은 일봉 데이터로 검사
-        fetch_unit = UNIT_DAY if unit == "price" else unit
-        cache_key = (market, code, fetch_unit)
-        if cache_key not in df_cache:
-            df_cache[cache_key] = fetch_data(market, code, fetch_unit, token)
-        df = df_cache[cache_key]
-
-        if df.empty:
-            log(f"⚠️ 데이터 없음: {name} ({code}) {UNIT_LABELS.get(fetch_unit, fetch_unit)}")
-            continue
-
+    groups = {}
+    for e in entries:
+        unit = UNIT_DAY if e["ma_unit"] == "price" else e["ma_unit"]
+        groups.setdefault((e["code"], unit), []).append(e)
+    failures = sent = 0
+    for (code, unit), rules in groups.items():
         try:
-            msg = check_entry(entry, df, market, code, name)
-        except Exception as e:
-            log(f"검사 에러 {name}: {e}")
+            if target_market == MARKET_KR:
+                time.sleep(0.6)
+            frame = fetch_data(target_market, code, unit, token, required_bars(rules))
+            if frame.empty:
+                raise ValueError("empty history")
+            log(f"{code} {unit} · {len(frame)}개 봉 · 마지막 {frame.index[-1]:%Y-%m-%d}")
+            messages, insufficient = collect_messages(rules, frame)
+            failures += insufficient
+            for message in messages:
+                if send_telegram(message):
+                    sent += 1
+                else:
+                    failures += 1
+                time.sleep(0.5)
+        except Exception as exc:
+            log(f"{code} {unit} 검사 실패 ({type(exc).__name__})")
+            failures += 1
+    log(f"검사 완료 · 발송 성공 {sent}개 · 오류 또는 이력 부족 {failures}개")
+    return int(failures > 0)
+
+
+def required_bars(rules):
+    # Keep enough bars to show trend, even on short moving averages.
+    return max(120, *(minimum_bars(e) for e in rules))
+
+
+def collect_messages(rules, frame):
+    """All rules here refer to one asset and one candle series."""
+    first = rules[0]
+    market, code = first["market"], first["code"]
+    unit = UNIT_DAY if first["ma_unit"] == "price" else first["ma_unit"]
+    events, messages = [], []
+    insufficient = 0
+    for e in rules:
+        need = minimum_bars(e)
+        if len(frame) < need:
+            log(f"{code} {unit} 이력 부족 {len(frame)}/{need}")
+            insufficient += 1
             continue
-
-        if msg:
-            send_telegram(msg)
-            log(f"📤 알림: {name} {entry.get('strategy', '이평선')} {unit}")
-            alert_count += 1
-            time.sleep(0.5)  # 텔레그램 rate limit 방지
-
-    log(f"=== 검사 완료 · 알림 {alert_count}개 발송 ===")
+        msg = check_entry(e, frame, market, code, e.get("name") or code)
+        if not msg:
+            continue
+        if e["ma_unit"] != "price" and not e.get("ma_long_period") and e.get("strategy") in (None, "ma"):
+            events.append((e, msg, trend(frame["close"])))
+        elif msg not in messages:
+            messages.append(msg)
+    if events:
+        name = first.get("name") or code
+        symbol = name if name == code else f"{name} ({code})"
+        price = format_price(market, frame["close"].iloc[-1])
+        title = (f"{MARKET_BADGES[market]} {symbol} · {UNIT_LABELS[unit]} "
+                 f"{frame.index[-1]:%Y-%m-%d}\n종가 {price}\n")
+        messages.extend(ma_messages(events, title, build_extras_text(frame, include_volume=False)))
+    return messages, insufficient
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())

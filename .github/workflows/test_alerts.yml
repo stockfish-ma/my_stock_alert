@@ -1,0 +1,114 @@
+name: 알림 규칙 테스트
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - 'alert_rules.py'
+      - 'alert_bot_daily.py'
+      - 'alert_bot_intraday.py'
+      - 'index.html'
+      - 'tests/test_alerts.py'
+      - 'tests/test_watchlist.cjs'
+      - '.github/workflows/test_alerts.yml'
+
+permissions:
+  contents: read
+
+jobs:
+  tests:
+    runs-on: ubuntu-latest
+    timeout-minutes: 6
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1
+        with:
+          python-version: '3.11'
+      - name: Test web settings and concurrent edits
+        run: node tests/test_watchlist.cjs
+      - name: Test daily and intraday alerts offline
+        run: |
+          python -m pip install requests pandas cryptography
+          python -m unittest discover -s tests -v
+
+  delivery:
+    needs: tests
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main' && github.event.before == 'f7eb128ee0c24a3405fce6ee81f33a568c20359f' && github.run_attempt == 1
+    permissions: {}
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    steps:
+      - name: Send one clearly labelled Telegram test
+        env:
+          TELEGRAM_TOKEN: ${{ secrets.TELEGRAM_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+        run: |
+          python3 - <<'PY'
+          import os, json, datetime, urllib.request, urllib.error
+          token = os.environ["TELEGRAM_TOKEN"]
+          target = os.environ["TELEGRAM_CHAT_ID"]
+          if not token or not target:
+              raise SystemExit("Telegram settings missing")
+          stamp = datetime.datetime.now(datetime.timezone(datetime.timedelta(hours=9)))
+          message = ("🔔 [테스트] 이평선 알림봇\n"
+                     "GitHub에서 보낸 연결 확인 메시지야.\n"
+                     "120일선 및 비트코인 일봉 수정 · 알림 규칙 테스트 통과\n"
+                     f"{stamp:%Y-%m-%d %H:%M} KST · 실제 매매 신호가 아니야.")
+          payload = json.dumps({"chat_id":target,"text":message}).encode()
+          try:
+              req = urllib.request.Request("https://api.telegram.org/bot"+token+"/sendMessage",
+                                           data=payload,headers={"Content-Type":"application/json"})
+              with urllib.request.urlopen(req, timeout=20) as response:
+                  info = json.load(response)
+          except urllib.error.HTTPError as error:
+              raise SystemExit(f"Telegram rejected test with HTTP {error.code}") from None
+          except Exception:
+              raise SystemExit("Telegram response unknown. Do not retry automatically.") from None
+          if not info.get("ok") or not info.get("result",{}).get("message_id"):
+              raise SystemExit("Telegram delivery not confirmed")
+          print("Telegram accepted exactly one test message", stamp.strftime("%Y-%m-%d %H:%M:%S KST"))
+          PY
+
+  verify-bars:
+    needs: tests
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main' && github.event.before == 'f7eb128ee0c24a3405fce6ee81f33a568c20359f' && github.run_attempt == 1
+    runs-on: ubuntu-latest
+    timeout-minutes: 4
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          persist-credentials: false
+      - run: python3 -m pip install requests pandas
+      - name: Check live closed bars without sending signals
+        env:
+          KIS_APPKEY: ${{ secrets.KIS_APPKEY }}
+          KIS_SECRETKEY: ${{ secrets.KIS_SECRETKEY }}
+          KIS_VIRTUAL: ${{ secrets.KIS_VIRTUAL }}
+        run: |
+          python3 - <<'PY'
+          from datetime import datetime,timezone
+          import alert_bot_daily as d
+          failed = []
+          for code in ("KRW-BTC","005930","000660"):
+              try:
+                  if code=="KRW-BTC":
+                      now=datetime.now(timezone.utc)
+                      bars=d.upbit_fetch(code,now=now,min_bars=122)
+                      assert bars.index[-1].date() < now.date()
+                  else:
+                      if code=="005930":
+                          token=d.get_kis_token()
+                      d.time.sleep(0.65)
+                      bars=d.kis_fetch_period(token,code,min_bars=122)
+                  assert bars.index.is_unique and bars.index.is_monotonic_increasing
+                  assert len(bars)>=122
+                  print(f"Verified {code} {len(bars)} bars ending {bars.index[-1]:%Y-%m-%d}")
+              except Exception as exc:
+                  failed.append(code)
+                  print(code, type(exc).__name__)
+          if failed:
+              raise SystemExit("Could not verify " + ", ".join(failed))
+          PY

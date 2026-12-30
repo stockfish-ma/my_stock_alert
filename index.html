@@ -146,6 +146,18 @@
   .config-form input {
     margin-bottom: 8px;
   }
+  .ma-settings { margin: 12px 0; padding: 12px; border: 1px solid #30363d; border-radius: 8px; }
+  .ma-settings summary { color: #79c0ff; font-weight: 600; font-size: 13px; }
+  .ma-settings label { color: #c9d1d9; display: flex; gap: 8px; align-items: center; line-height: 1.5; }
+  .ma-settings input[type=checkbox] { width: 16px; height: 16px; accent-color: #238636; flex-shrink: 0; }
+  .ma-settings .help { line-height: 1.6; }
+  .item .info { min-width: 0; overflow-wrap: anywhere; }
+  .item button { margin-left: 5px; }
+  dialog { margin: auto; width: min(92vw, 430px); background: #161b22; border: 1px solid #484f58;
+           padding: 20px; color: #c9d1d9; border-radius: 12px; }
+  dialog::backdrop { background: #000a; }
+  dialog h2 { font-size: 15px; }
+  .status { white-space: pre-wrap; }
 </style>
 </head>
 <body>
@@ -226,7 +238,11 @@
   <!-- 단순 이평선 -->
   <div id="form-ma">
     <label>이평선 기간</label>
-    <input id="ma-period" type="number" value="20" placeholder="예: 20">
+    <input id="ma-period" type="number" min="2" max="500" step="1" value="20" placeholder="예: 20">
+    <details class="ma-settings">
+      <summary>이평선 알림 옵션</summary>
+      <div id="ma-new"></div>
+    </details>
   </div>
 
   <!-- 크로스 -->
@@ -301,7 +317,81 @@
   <div id="list-status"></div>
 </div>
 
+<dialog id="ma-editor" aria-labelledby="edit-title">
+  <h2 id="edit-title">알림 설정</h2>
+  <div id="ma-edit" class="ma-settings"></div>
+  <div id="edit-status"></div>
+  <button id="edit-save" onclick="saveOptions()">저장</button>
+  <button class="secondary" onclick="document.getElementById('ma-editor').close()">취소</button>
+</dialog>
+
 <script>
+function isMA(e) {
+  return e.ma_unit !== "price" && !e.ma_long_period && (!e.strategy || e.strategy === "ma");
+}
+
+function optionFields(id, rule={}) {
+  const fields = [
+    ["near", "이평선 ±1% 범위에 처음 진입하면 알림", Number(rule.near_pct) > 0],
+    ["confirm", "돌파·이탈 후 다음 봉 종가로 한 번 더 확인", rule.confirm_bar],
+    ["volume", "거래량이 평균의 1.5배 이상일 때만 알림", rule.volume_only],
+    ["merge", "같은 종목·같은 봉의 이평선 알림 묶기", rule.merge_ma !== false],
+    ["trend", "20·60·120 이평선의 정배열·역배열 표시", rule.show_trend !== false],
+  ];
+  document.getElementById(id).innerHTML = fields.map(([key, label, checked]) =>
+    `<label><input type="checkbox" id="${id}-${key}" ${checked ? "checked" : ""}>${label}</label>`
+  ).join("") + '<p class="help">직전 20개 봉 평균 대비 1.5배 이상이면 🔥 표시합니다. 거래량 필터를 켜면 근접 알림에도 적용됩니다. 다음 봉 확인은 돌파·이탈에만 적용됩니다. 묶기는 배열 표시 설정이 같을 때 적용됩니다.</p>';
+}
+function readOptions(id) {
+  const checked = key => document.getElementById(id + "-" + key).checked;
+  return {
+    ...(checked("near") ? {near_pct: 1} : {}),
+    ...(checked("confirm") ? {confirm_bar: true} : {}),
+    ...(checked("volume") ? {volume_only: true} : {}),
+    ...(checked("merge") ? {} : {merge_ma: false}),
+    ...(checked("trend") ? {} : {show_trend: false}),
+  };
+}
+function optionSummary(e) {
+  return [e.near_pct && "근접 ±" + e.near_pct + "%", e.confirm_bar && "다음 봉 확인",
+          e.volume_only && "거래량 ≥1.5배", e.merge_ma !== false && "묶기",
+          e.show_trend !== false && "배열"].filter(Boolean).join(" · ");
+}
+let editing = null;
+function editOptions(index) {
+  const e = _currentWatchlist[index];
+  editing = {index, original: JSON.stringify(e), sha: _fileSha};
+  document.getElementById("edit-title").textContent = e.code + " · " + formatEntry(e);
+  document.getElementById("edit-status").replaceChildren();
+  optionFields("ma-edit", e);
+  document.getElementById("ma-editor").showModal();
+}
+async function saveOptions() {
+  if (!editing || !getConfig()) return;
+  const {index, original, sha} = editing;
+  if (sha !== _fileSha || original !== JSON.stringify(_currentWatchlist[index])) {
+    showStatus("edit-status", "목록이 바뀌었습니다. 새로고침 후 다시 선택해 주세요.", "err");
+    return;
+  }
+  const next = _currentWatchlist.slice();
+  const rule = {...next[index]};
+  for (const key of ["near_pct","confirm_bar","volume_only","merge_ma","show_trend"]) delete rule[key];
+  next[index] = Object.assign(rule, readOptions("ma-edit"));
+  const save = document.getElementById("edit-save");
+  save.disabled = true;
+  try {
+    await saveWatchlistFile(next, "Update MA alert options for " + rule.code);
+    _currentWatchlist = next;
+    document.getElementById("ma-editor").close();
+    renderWatchlist();
+    showStatus("list-status", "알림 설정을 저장했습니다.", "ok");
+  } catch (err) {
+    showStatus("edit-status", "저장 실패 · " + err.message + " · 목록을 새로고침한 후 다시 시도하세요.", "err");
+  } finally {
+    save.disabled = false;
+  }
+}
+
 // ==================== 설정 관리 ====================
 
 function loadConfig() {
@@ -531,7 +621,9 @@ function renderWatchlist() {
         <div class="item">
           <div class="info">
             <div class="signal">${escapeHtml(formatEntry(entry))}</div>
+            ${isMA(entry) ? `<div class="help">${escapeHtml(optionSummary(entry))}</div>` : ""}
           </div>
+          ${isMA(entry) ? `<button class="secondary" onclick="editOptions(${idx})">설정</button>` : ""}
           <button class="danger" onclick="deleteEntry(${idx})">삭제</button>
         </div>
       `;
@@ -587,8 +679,8 @@ async function addEntry() {
 
   if (strategy === "ma") {
     const period = Number(document.getElementById("ma-period").value);
-    if (!period || period < 2) { showStatus("add-status", "❌ 이평선 기간은 2 이상", "err"); return; }
-    newEntries.push({ ...baseEntry, ma_unit: unit, ma_period: period });
+    if (!Number.isInteger(period) || period < 2 || period > 500) { showStatus("add-status", "이평선 기간은 2~500 사이의 정수로 입력하세요", "err"); return; }
+    newEntries.push({ ...baseEntry, ma_unit: unit, ma_period: period, ...readOptions("ma-new") });
   } else if (strategy === "cross") {
     const s = Number(document.getElementById("cross-short").value);
     const l = Number(document.getElementById("cross-long").value);
@@ -645,7 +737,7 @@ async function addEntry() {
   try {
     if (updated.length === _currentWatchlist.length) {
       renderWatchlist();
-      showStatus("add-status", "이미 등록된 조건입니다.", "info");
+      showStatus("add-status", "이미 등록된 조건입니다. 기존 이평선은 목록에서 설정을 눌러 수정하세요.", "info");
       return;
     }
     await saveWatchlistFile(updated, `Add: ${name} (${code})`);
@@ -692,6 +784,7 @@ async function deleteEntry(idx) {
 
 window.addEventListener("DOMContentLoaded", () => {
   loadConfig();
+  optionFields("ma-new");
   updateStrategyForm();
   // 설정이 다 있으면 자동 로드
   if (localStorage.getItem("gh_pat")) {

@@ -7,6 +7,7 @@ The existing daily/news workflows remain untouched.
 from __future__ import annotations
 
 import argparse
+from alert_rules import minimum_bars, ma_event, trend, ma_messages
 import base64
 from collections import defaultdict
 from datetime import datetime, timedelta, timezone
@@ -283,8 +284,64 @@ def format_message(e, strategy, params, row):
             f"종가: {price}\n{row['detail']}")
 
 
+def evaluate_ma_group(entries, rows, state, now, send):
+    """Batch MA events by actual close. Never advance past an unsuccessful delivery."""
+    import pandas as pd
+    rows = [r for r in rows if r[0] <= epoch(now) - GRACE]
+    if not rows:
+        return 0
+    frame = pd.DataFrame(rows, columns=["end", "open", "high", "low", "close", "volume"])
+    marks = state["watermarks"]
+    newest = int(rows[-1][0])
+    pending = {}
+    for e in entries:
+        strategy, params = entry_params(e)
+        key = entry_key(e, strategy, params)
+        need = minimum_bars(e)
+        if key not in marks or len(rows) < need:
+            marks[key] = max(int(marks.get(key, 0)), newest)
+            log(f"{e['code']} {e['ma_unit']} 기준 설정 · 이력 {len(rows)}/{need}")
+        elif marks[key] < newest:
+            pending[key] = (e, need)
+    if not pending:
+        return 0
+    count = 0
+    oldest = epoch(now - timedelta(hours=CATCHUP_HOURS))
+    for idx, row in enumerate(rows):
+        end = int(row[0])
+        due = [key for key in pending if marks[key] < end]
+        if not due:
+            continue
+        events = []
+        if end >= oldest:
+            closed = frame.iloc[:idx + 1]
+            for key in due:
+                e, need = pending[key]
+                if idx + 1 >= need:
+                    line = ma_event(e, closed)
+                    if line:
+                        events.append((e, line, trend(closed["close"])))
+        if events:
+            e = events[0][0]
+            stamp = datetime.fromtimestamp(end, KST)
+            code = e["code"]
+            name = e.get("name") or code
+            symbol = name if name == code else f"{name} ({code})"
+            title = (f"{symbol} · {LABELS[e['ma_unit']]} · {stamp:%Y-%m-%d %H:%M} KST\n"
+                     f"종가 {price_text(row[4])}\n")
+            for message in ma_messages(events, title):
+                if not send(message):
+                    raise RuntimeError("Telegram sending failed (retry next run)")
+                count += 1
+        for key in due:
+            marks[key] = end
+    return count
+
+
 def evaluate_entry(e, rows, state, now, send):
     strat, params = entry_params(e)
+    if strat == "ma":
+        return evaluate_ma_group([e], rows, state, now, send)
     key = entry_key(e, strat, params)
     rows = [r for r in rows if int(r[0]) <= epoch(now) - GRACE]
     marks = state["watermarks"]
@@ -581,7 +638,7 @@ def run():
                         bars[unit] = store[unit] = merge_records(previous, completed)
                 else:
                     for unit, choices in by_unit.items():
-                        needed = min(MAX_HISTORY, max(max(history_needed(s, p) for e,s,p,k in choices) + 20, 200))
+                        needed = min(MAX_HISTORY, max(max(max(history_needed(s, p), minimum_bars(e)) for e,s,p,k in choices) + 40, 200))
                         try:
                             bars[unit] = api.crypto(code, unit, needed, now) if market == "crypto" else api.us(code, unit, needed, now, calendars[market])
                         except Exception as exc:
@@ -594,7 +651,16 @@ def run():
                         log(f"{market}:{code} {unit}: 마감 데이터 없음")
                         errors += 1
                         continue
+                    ma_rules = [e for e, s, _, _ in choices if s == "ma"]
+                    if ma_rules:
+                        try:
+                            count += evaluate_ma_group(ma_rules, bars[unit], state, now, api.send)
+                        except Exception as exc:
+                            log(f"{market}:{code} {unit} 이평선 검사 오류: {type(exc).__name__}")
+                            errors += 1
                     for e, s, p, key in choices:
+                        if s == "ma":
+                            continue
                         try:
                             count += evaluate_entry(e, bars[unit], state, now, api.send)
                         except Exception as exc:

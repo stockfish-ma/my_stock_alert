@@ -1,0 +1,142 @@
+"""No network or secret required. Reproduce both daily alert regressions."""
+from datetime import datetime, timedelta, timezone
+import sys
+import unittest
+from unittest.mock import Mock, patch
+import pandas as pd
+try:
+    import requests
+except ModuleNotFoundError:
+    sys.modules["requests"] = Mock()
+import alert_bot_daily as daily
+import alert_bot_intraday as intra
+from alert_rules import ma_event, trend
+
+UTC = timezone.utc
+NOW = datetime(2026,12,30,0,17,tzinfo=UTC)
+BASE = dict(code="005930", market="kr", ma_unit="day", ma_period=120)
+
+
+def frame(prices, volumes=None):
+    return pd.DataFrame({"close": prices, "high": prices, "low": prices, "open": prices,
+                         "volume": volumes or [10]*len(prices)},
+                        index=pd.date_range(end="2026-12-29", periods=len(prices)))
+
+
+def candle(dt, close):
+    return dict(candle_date_time_utc=dt.strftime("%Y-%m-%dT%H:%M:%S"),
+                opening_price=100, high_price=120, low_price=90,
+                trade_price=close, candle_acc_trade_volume=30)
+
+
+class Daily(unittest.TestCase):
+    @patch.object(daily.time, "sleep")
+    def test_kr_second_page_both_directions(self, sleep):
+        for code, pivot, signal in [("005930",[95,105],"상향 돌파"), ("000660",[105,95],"하향 이탈")]:
+            def api(url, headers, params, timeout):
+                self.assertEqual(params["FID_INPUT_ISCD"],code)
+                dates = pd.bdate_range(end=params["FID_INPUT_DATE_2"], periods=100)[::-1]
+                items = [dict(stck_bsop_date=d.strftime("%Y%m%d"), stck_oprc=100, stck_hgpr=110,
+                              stck_lwpr=90, stck_clpr=(pivot[1-i] if i<2 and get.call_count==1 else 100),
+                              acml_vol=10) for i,d in enumerate(dates)]
+                return Mock(ok=True, json=lambda:dict(rt_cd="0",output2=items[::-1]))
+            with patch.object(daily.requests, "get", side_effect=api) as get:
+                rules = [dict(BASE, code=code, ma_period=p) for p in (60,120)]
+                prices = daily.fetch_data("kr",code,"day","mock",daily.required_bars(rules))
+                self.assertEqual(get.call_count,2)
+                self.assertEqual(len(prices),200)
+                self.assertTrue(prices.index.is_unique and prices.index.is_monotonic_increasing)
+                messages, missing = daily.collect_messages(rules, prices)
+                self.assertEqual((len(messages), missing), (1,0))
+                self.assertIn("이평선 120", messages[0])
+                self.assertIn("이평선 60", messages[0])
+                self.assertIn(signal, messages[0])
+
+    def test_upbit_excludes_unfinished_day_and_retains_120_cross(self):
+        candles = [candle(NOW.replace(minute=0)-timedelta(days=i), p)
+                   for i,p in enumerate([50,105,95]+[100]*119)]
+        with patch.object(daily.requests, "get",return_value=Mock(json=lambda:candles)) as get:
+            prices = daily.upbit_fetch("KRW-BTC",now=NOW)
+            self.assertEqual(get.call_args.kwargs["params"]["to"],"2026-12-30T00:00:00Z")
+            self.assertEqual(prices.index[-1],pd.Timestamp("2026-12-29 09:00"))
+            self.assertEqual(len(prices),121)
+            self.assertIn("상향 돌파",ma_event(BASE,prices))
+
+    def test_upbit_before_and_at_rollover(self):
+        with patch.object(daily.requests, "get",return_value=Mock(json=lambda:[])) as get:
+            for instant,day in [(NOW.replace(minute=0)-timedelta(seconds=1),29),(NOW.replace(minute=0),30)]:
+                daily.upbit_fetch("KRW-BTC",now=instant)
+                self.assertEqual(get.call_args.kwargs["params"]["to"],f"2026-12-{day}T00:00:00Z")
+
+    @patch.object(daily.time, "sleep")
+    def test_upbit_long_history(self, sleep):
+        def get(url, params, timeout):
+            self.assertLessEqual(params["count"],200)
+            t = datetime.fromisoformat(params["to"])
+            return Mock(json=lambda:[candle(t-timedelta(days=i+1),100) for i in range(params["count"])])
+        with patch.object(daily.requests, "get",side_effect=get):
+            df = daily.upbit_fetch("KRW-BTC",min_bars=502,now=NOW)
+            self.assertGreaterEqual(len(df),502)
+            self.assertTrue(df.index.is_unique)
+
+    def test_missing_history_does_not_hide_shorter_condition(self):
+        rules = [BASE, dict(BASE,ma_period=60)]
+        messages, missing = daily.collect_messages(rules, frame([100]*98+[90,110]))
+        self.assertEqual((len(messages), missing),(1,1))
+        self.assertIn("이평선 60",messages[0])
+        self.assertNotIn("이평선 120",messages[0])
+
+    def test_confirmation(self):
+        e = dict(BASE,confirm_bar=True)
+        self.assertEqual(daily.required_bars([e]),122)
+        self.assertIsNone(ma_event(e, frame([100]*120+[90,105])))
+        self.assertIsNone(ma_event(e, frame([100]*119+[90,105,95])))
+        self.assertIn("다음 봉 확인",ma_event(e, frame([100]*119+[90,105,106])))
+        self.assertIn("하향 이탈",ma_event(e, frame([100]*119+[110,95,94])))
+
+    def test_volume_uses_20_prior_bars_and_breakout_volume(self):
+        prices = [100]*119+[90,105,106]
+        e = dict(BASE,volume_only=True,confirm_bar=True)
+        self.assertIn("🔥",ma_event(e,frame(prices,[10]*120+[15,2])))
+        self.assertIsNone(ma_event(e,frame(prices,[10]*120+[14,22])))
+        self.assertIn("상향 돌파",ma_event(BASE,frame(prices[:-1])))
+
+    def test_near_cross_and_staying_inside(self):
+        e = dict(BASE,near_pct=1)
+        a = [100]*119+[95,99.5]
+        self.assertIn("근접",ma_event(e,frame(a)))
+        self.assertIsNone(ma_event(e,frame(a+[99.6])))
+        self.assertIn("상향 돌파",ma_event(e,frame(a+[100.2])))
+        self.assertIsNone(ma_event(BASE,frame(a)))
+        self.assertIn("근접",ma_event(e,frame([100]*119+[104,100.5])))
+
+    def test_trend_and_optout(self):
+        self.assertEqual(trend(pd.Series(range(120))),"정배열")
+        self.assertEqual(trend(pd.Series(range(120,0,-1))),"역배열")
+        self.assertEqual(trend(pd.Series([20]*120)),"혼조")
+        self.assertEqual(trend(pd.Series([20]*20)),"이력 부족")
+        rules = [BASE,dict(BASE,ma_period=60,merge_ma=False,show_trend=False)]
+        messages,_ = daily.collect_messages(rules,frame([100]*119+[90,110]))
+        self.assertEqual(len(messages),2)
+        self.assertNotIn("배열",messages[-1])
+
+    def test_intraday_group_remains_retryable(self):
+        now = NOW.replace(minute=0)
+        prices = [100]*120+[90,105]
+        rows = [[int((now-timedelta(minutes=5*(len(prices)-i))).timestamp()),v,v,v,v,10]
+                for i,v in enumerate(prices)]
+        rules = [dict(BASE,ma_period=p,ma_unit="5m") for p in (60,120)]
+        state = intra.empty_state()
+        send = Mock(return_value=False)
+        intra.evaluate_ma_group(rules,rows[:-1],state,now,send)
+        with self.assertRaises(RuntimeError):
+            intra.evaluate_ma_group(rules,rows,state,now,send)
+        send = Mock(return_value=True)
+        self.assertEqual(intra.evaluate_ma_group(rules,rows,state,now,send),1)
+        self.assertEqual(intra.evaluate_ma_group(rules,rows,state,now,send),0)
+        send.assert_called_once()
+        self.assertIn("이평선 120",send.call_args.args[0])
+        self.assertIn("이평선 60",send.call_args.args[0])
+
+if __name__ == "__main__":
+    unittest.main()
