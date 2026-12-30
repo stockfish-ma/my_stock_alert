@@ -3,7 +3,7 @@
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
-<title>워치리스트 관리</title>
+<title>추세 알림 · 관심 종목</title>
 <style>
   * { box-sizing: border-box; margin: 0; padding: 0; }
   body {
@@ -158,41 +158,54 @@
   dialog::backdrop { background: #000a; }
   dialog h2 { font-size: 15px; }
   .status { white-space: pre-wrap; }
+
+  body { max-width:820px; padding:clamp(10px,3vw,24px); color-scheme:dark; word-break:keep-all }
+  h1 {font-size:24px;color:#edf3fa}
+  .card {border-radius:15px}
+  .card h2, dialog h2, .section-title {font-size:17px; font-weight:650; margin:0}
+  .help,.subtitle,details summary,label {font-size:14px;line-height:1.6;color:#aab8cd}
+  .section-title, .advanced, #archive details {margin-top:16px}
+  .level, .weight, .asset, .toolbar, .asset-body {display:flex; align-items:center; gap:10px;justify-content:space-between}
+  .toolbar button, .asset button {margin:0}
+  .level select {width:46%}
+  .weight {display:grid;grid-template-columns:62px 1fr 46px}
+  .weight input {accent-color:#5aa5ff;padding:0}
+  #weight-bar {overflow:hidden; display:flex; margin:16px 0 7px; height:10px; border-radius:5px}
+  #ratios {font-size:13px}
+  .asset {border-bottom:1px solid #2d3745;gap:6px}
+  .asset:last-child {border:0}
+  .asset-body {background:none;text-align:left;flex:1;min-width:0;font-size:16px;line-height:1.5;padding:16px 5px;overflow-wrap:anywhere}
+  .asset-body:hover {background:#1d293b}
+  .asset-body span:last-child {text-align:right;flex-shrink:0;font-weight:400;font-size:14px}
+  .asset-body small {display:block;font-size:12px; font-weight:400;color:#a0b1c9}
+  .switch {padding:10px}
+  dialog {width:min(94vw,480px);max-height:90dvh}
+  .controls {position:sticky; bottom:-20px;background:#161b22; padding:5px 0 12px}
+  summary {color:#90c5ff}
+  @media(max-width:520px){.card {padding:11px}.asset-body small {font-size:12px;max-width:142px}.asset-body {font-size:14px;gap:4px}.switch {padding:6px}.asset-body span:last-child {font-size:13px}.row{flex-wrap:wrap}}
 </style>
 </head>
 <body>
 
-<h1>📋 워치리스트 관리</h1>
-<p class="subtitle">GitHub Actions 일봉 · 시간봉 · 분봉 알림 관리</p>
+<h1>추세 알림</h1>
+<p class="subtitle">100점에 가까울수록 상승세가 강해요. 50점은 중립, 0점은 강한 하락이에요.</p>
 
-<!-- GitHub 설정 -->
 <div class="card">
-  <details id="config-section">
-    <summary>⚙️ GitHub 설정 (처음 한 번만)</summary>
-    <div class="config-form">
-      <label>GitHub 사용자명</label>
-      <input id="github-owner" placeholder="예: stockfish-ma">
-
-      <label>저장소 이름</label>
-      <input id="github-repo" placeholder="예: my_stock_alert">
-
-      <label>Personal Access Token (PAT)</label>
-      <input id="github-pat" type="password" placeholder="ghp_...">
-      <div class="help">
-        <a href="https://github.com/settings/tokens?type=beta" target="_blank" style="color:#58a6ff">새 토큰 발급 →</a>
-        Repository access: 이 저장소만 / Permissions: Contents Read+Write
-      </div>
-
-      <button onclick="saveConfig()">저장</button>
-      <button class="secondary" onclick="testConnection()">연결 테스트</button>
-    </div>
-  </details>
-  <div id="config-status"></div>
+  <div class="toolbar"><h2>관심 종목</h2><button class="secondary" onclick="loadWatchlist()">새로고침</button></div>
+  <div id="trend-items"></div>
+  <div class="help">종목을 누르면 가중치와 소리·무음을 설정할 수 있어요. 오른쪽 버튼은 종합 알림을 끄거나 켜요. 시각은 한국 기준이에요.</div>
+  <div id="list-status"></div>
 </div>
-
+<dialog id="trend-editor" aria-labelledby="trend-name">
+  <h2 id="trend-name"></h2>
+  <div id="trend-options"></div><div id="trend-status"></div>
+  <div class="controls"><button id="trend-save" onclick="saveTrend()">저장</button>
+  <button class="secondary" onclick="byId('trend-editor').close()">취소</button>
+  <button class="danger" onclick="removeTrend()">삭제</button></div>
+</dialog>
 <!-- 종목 추가 -->
 <div class="card">
-  <h2>➕ 종목 추가</h2>
+  <details><summary>＋ 종목 추가</summary>
 
   <label>마켓</label>
   <select id="market">
@@ -212,6 +225,14 @@
     </div>
   </div>
 
+  <label for="setup">알림 방식</label>
+  <select id="setup" onchange="updatePanels()"><option value="trend">종합 추세 알림</option><option value="single">개별 신호 추가</option></select>
+  <div id="preset-fields">
+    <label for="new-profile">투자 유형</label>
+    <select id="new-profile"><option value="auto">자동 선택</option><option value="stock">개별 주식</option><option value="crypto">가상자산</option><option value="index">장기 지수</option></select>
+    <p class="help">종목당 한 번만 추가하세요. 분봉부터 월봉까지 종합해 중요할 때 알려요. 첫 검사에서는 기준만 저장해요.</p>
+  </div>
+  <div id="single-fields" hidden>
   <label for="unit">봉 단위</label>
   <select id="unit" onchange="updateStrategyForm()">
     <option value="5m">5분봉</option>
@@ -305,16 +326,40 @@
     <div class="help">선택한 봉 단위로 5×20 크로스와 MACD(12, 26, 9)를 함께 등록합니다.</div>
   </div>
 
+  </div>
   <button onclick="addEntry()">+ 추가</button>
-  <div id="add-status"></div>
+  <div id="add-status"></div></details>
 </div>
 
 <!-- 워치리스트 -->
 <div class="card">
-  <h2>📋 현재 워치리스트 <span id="list-count" style="color:#8b949e;font-weight:normal;font-size:12px"></span></h2>
-  <button class="secondary" onclick="loadWatchlist()">🔄 새로고침</button>
-  <div id="list-container"></div>
-  <div id="list-status"></div>
+  <details><summary>개별 신호 <span id="list-count"></span></summary>
+  <div id="list-container"></div></details>
+  <div id="archive"></div>
+</div>
+<!-- GitHub 설정 -->
+<div class="card">
+  <details id="config-section">
+    <summary>⚙️ GitHub 설정 (처음 한 번만)</summary>
+    <div class="config-form">
+      <label>GitHub 사용자명</label>
+      <input id="github-owner" placeholder="예: stockfish-ma">
+
+      <label>저장소 이름</label>
+      <input id="github-repo" placeholder="예: my_stock_alert">
+
+      <label>Personal Access Token (PAT)</label>
+      <input id="github-pat" type="password" placeholder="ghp_...">
+      <div class="help">
+        <a href="https://github.com/settings/tokens?type=beta" target="_blank" style="color:#58a6ff">새 토큰 발급 →</a>
+        Repository access: 이 저장소만 / Permissions: Contents Read+Write
+      </div>
+
+      <button onclick="saveConfig()">저장</button>
+      <button class="secondary" onclick="testConnection()">연결 테스트</button>
+    </div>
+  </details>
+  <div id="config-status"></div>
 </div>
 
 <dialog id="ma-editor" aria-labelledby="edit-title">
@@ -326,6 +371,177 @@
 </dialog>
 
 <script>
+const byId=id=>document.getElementById(id);
+const presetWeights={crypto:[5,5,10,20,35,20,5],stock:[3,4,6,12,40,25,10],index:[1,1,3,5,30,35,25]};
+const investment={crypto:"가상자산",stock:"개별 주식",index:"장기 지수"};
+const units=["5분봉","15분봉","30분봉","1시간봉","일봉","주봉","월봉"];
+const modes={watch:"silent",warning:"sound",danger:"sound",urgent:"sound",crash:"sound",recovery:"silent"};
+const labels={watch:"주의",warning:"경고",danger:"위험",urgent:"긴급",crash:"급락 감지",recovery:"추세 회복"};
+const tickers={"000660":"SK하이닉스","005930":"삼성전자","KRW-BTC":"비트코인",NVDA:"엔비디아",GOOGL:"알파벳",TSM:"TSMC",QQQ:"나스닥 100"};
+let latestScores={},currentTrend=null;
+const active=e=>e.enabled!==false;
+const isTrend=e=>e.strategy==="trend";
+const displayName=e=>e.name && e.name!==e.code?e.name:tickers[e.code]||e.code;
+const infer=(market,code)=>market==="crypto"?"crypto":/^(QQQ|QQQM|SPY|VOO|IVV|VTI|DIA|IWM)$/.test(code)?"index":"stock";
+const grade=x=>x>=80?"강한 상승":x>=60?"상승":x>=41?"중립":x>=21?"하락":"강한 하락";
+const gradeColor=x=>x>=60?"#56d6ad":x>=41?"#f0c267":"#ff8279";
+function getSnapshot(e){
+  const x=latestScores[e.market+":"+e.code];
+  return x && Number.isFinite(x.score) && x.weights?.join() === (e.weights||presetWeights[e.profile]).join()?x:null;
+}
+function timeLabel(x){
+  const t=new Date(x.time*1000);
+  return t.toLocaleString("ko-KR",{timeZone:"Asia/Seoul",month:"numeric",day:"numeric",hour:"2-digit",minute:"2-digit",hour12:false})+" 기준"+(x.partial?" · 일부 주기 대기":"");
+}
+async function loadScores(){
+  const owner=localStorage.getItem("gh_owner")||"stockfish-ma";
+  const repo=localStorage.getItem("gh_repo")||"my_stock_alert";
+  try{
+    const r=await fetch(`https://api.github.com/repos/${owner}/${repo}/contents/scores.json?ref=trend-status`,{cache:"no-store",headers:{Accept:"application/vnd.github.raw+json"}});
+    if(!r.ok) throw Error("scores");
+    latestScores=await r.json();
+  }catch{latestScores={}}
+}
+function updatePanels(){
+  const simple=byId("setup").value==="trend";
+  byId("single-fields").hidden=simple;
+  byId("preset-fields").hidden=!simple;
+}
+function profileOptions(current){
+  return Object.entries(investment).map(([k,v])=>`<option value="${k}" ${current===k?"selected":""}>${v}</option>`).join("");
+}
+function weightPanel(){
+  const w=currentTrend.weights;
+  const combined=[w.slice(0,4).reduce((a,b)=>a+b),...w.slice(4)];
+  byId("weight-bar").innerHTML=combined.map((p,i)=>`<i style="width:${p}%;background:${["#5898ff","#41c8bd","#ae98ff","#eab268"][i]}"></i>`).join("");
+  byId("ratios").textContent=combined.map((p,i)=>["단기","일봉","주봉","월봉"][i]+" "+p+"%").join(" · ");
+  w.forEach((x,i)=>{byId("w"+i).value=x;byId("v"+i).textContent=x+"%"});
+}
+function changeProfile(type){
+  currentTrend.profile=type;
+  currentTrend.weights=[...presetWeights[type]];
+  weightPanel();
+}
+function adjust(i,x){
+  const ref=currentTrend.origin||currentTrend.weights;
+  const sum=100-ref[i];
+  const f=ref.map((v,j)=>j===i?0:(100-x)*(sum?v/sum:1/6));
+  const next=f.map(Math.floor);
+  const rest=100-x-next.reduce((a,b)=>a+b);
+  f.map((v,j)=>[v-next[j],j]).filter(a=>a[1]!==i).sort((a,b)=>b[0]-a[0]).slice(0,rest).forEach(a=>next[a[1]]++);
+  next[i]=x;
+  currentTrend.weights=next;
+  weightPanel();
+}
+function editTrend(idx){
+  const e=_currentWatchlist[idx], details=getSnapshot(e);
+  currentTrend={idx,sha:_fileSha,original:JSON.stringify(e),profile:e.profile,weights:[...(e.weights||presetWeights[e.profile])]};
+  const chosen={...modes,...e.alerts};
+  byId("trend-name").textContent=displayName(e)+" · 추세 알림";
+  byId("trend-status").replaceChildren();
+  byId("trend-options").innerHTML=`
+    <p class="help" id="last-trend"></p>
+    <label for="profile">투자 유형</label>
+    <select id="profile" onchange="changeProfile(this.value)">${profileOptions(e.profile)}</select>
+    <div id="weight-bar"></div><div id="ratios"></div>
+    <details class="advanced"><summary>봉별 가중치 조정</summary>
+    ${units.map((u,i)=>`<label class="weight">${u}<input type="range" min="0" max="100" id="w${i}" onpointerdown="currentTrend.origin=currentTrend.weights.slice()" onblur="currentTrend.origin=null" onchange="currentTrend.origin=null" oninput="adjust(${i},Number(this.value))"><span id="v${i}"></span></label>`).join("")}
+    <button class="secondary" onclick="changeProfile(currentTrend.profile)">기본 비중 복원</button>
+    <p class="help">합계는 100%로 유지돼요. 급락은 가중치와 별도로 감시해요.</p></details>
+    <div class="section-title">텔레그램 알림</div>
+    ${Object.keys(modes).map(k=>`<label class="level">${labels[k]}<select id="mode-${k}">
+    ${Object.entries({off:"끄기",silent:"🔕 무음",sound:"🔔 소리"}).map(([v,label])=>`<option value="${v}" ${chosen[k]===v?"selected":""}>${label}</option>`).join("")}
+    </select></label>`).join("")}
+    <details class="advanced"><summary>언제 알림이 오나요?</summary>
+    <p class="help">분봉마다 보내지 않아요. 추세 약화 폭과 새 이평선 이탈, 여러 주기의 동시 하락, 거래량을 함께 봐요. 120일선 신규 이탈은 최소 경고예요. 같은 방향의 반복 알림은 기본 1시간 제한하고, 더 심한 경고는 먼저 알려요.</p>
+    <p class="help">급락은 5분봉 3개 누적 또는 직전 일봉 대비 하락으로 판단해요. 가상자산 3%·6%, 개별 주식 2.5%·5%, 장기 지수 1.5%·3%예요. 첫 검사 때는 기준만 저장해요.</p></details>
+    <details class="advanced"><summary>알림 예시</summary>
+    <p class="help" style="white-space:pre-line">🔴 ${escapeHtml(displayName(e))} | 하락 경고
+📊 추세 32점  ▼18 (전일 대비)
+단기 🟠하락  중기 🔴하락  장기 🟢상승
+💡 일봉 종가가 120일선 아래로 내려갔습니다.</p></details>`;
+  byId("last-trend").textContent=details?details.groups.map((v,i)=>["단기 ","중기 ","장기 "][i]+(v===null?"대기":grade(v))).join(" · "):"점수는 마감된 봉이 모이면 표시돼요.";
+  weightPanel();
+  byId("trend-editor").showModal();
+}
+async function saveTrend(){
+  const {idx,sha,original,profile,weights}=currentTrend;
+  if(!getConfig()){byId("trend-editor").close();return;}
+  if(sha!==_fileSha || JSON.stringify(_currentWatchlist[idx])!==original){
+    showStatus("trend-status","목록을 새로고침하고 다시 선택해 주세요.","err");return;
+  }
+  const next=_currentWatchlist.slice();
+  const alerts=Object.fromEntries(Object.keys(modes).map(k=>[k,byId("mode-"+k).value]));
+  next[idx]={...next[idx],profile,weights,alerts};
+  byId("trend-save").disabled=true;
+  try{
+    await saveWatchlistFile(next,"Update trend settings for "+next[idx].code);
+    _currentWatchlist=next;
+    renderWatchlist();
+    byId("trend-editor").close();
+    showStatus("list-status","종합 알림 설정을 저장했어요.","ok");
+  }catch(e){showStatus("trend-status","저장 실패 · "+e.message+" · 새로고침 후 다시 시도하세요.","err")}
+  finally{byId("trend-save").disabled=false}
+}
+async function switchRules(restore){
+  const previous=_currentWatchlist.filter(e=>e.archived && !isTrend(e));
+  const group=new Set(previous.map(e=>e.market+":"+e.code));
+  if(!group.size||!confirm(restore?"보관한 일봉 조건을 다시 켜고 해당 종목의 종합 알림을 끌까요?":"보관한 일봉 조건을 끄고 해당 종목의 종합 알림으로 돌아갈까요?"))return;
+  const next=_currentWatchlist.map(e=>{
+    if(!group.has(e.market+":"+e.code))return e;
+    if(isTrend(e))return {...e,enabled:!restore};
+    return e.archived?{...e,enabled:restore}:e;
+  });
+  if(!restore){
+    for(const e of previous)if(!next.some(x=>isTrend(x)&&x.code===e.code&&x.market===e.market)){
+      next.push({market:e.market,code:e.code,name:e.name,strategy:"trend",ma_unit:"trend",profile:infer(e.market,e.code)});
+    }
+  }
+  await commitList(next,restore?"Restore saved daily rules":"Resume combined profiles");
+}
+async function commitList(next,message){
+  if(!getConfig())return;
+  try{
+    await saveWatchlistFile(next,message);
+    _currentWatchlist=next;
+    renderWatchlist();
+    showStatus("list-status","저장했습니다.","ok");
+  }catch(e){showStatus("list-status","저장 실패 · "+e.message+" · 새로고침 후 다시 시도하세요.","err")}
+}
+async function toggleTrend(i){
+  const next=_currentWatchlist.slice();
+  next[i]={...next[i],enabled:!active(next[i])};
+  await commitList(next,"Toggle trend for "+next[i].code);
+}
+function drawTrends(){
+  let html="";
+  const previous=_currentWatchlist.filter(e=>e.archived&&!isTrend(e));
+  _currentWatchlist.forEach((e,i)=>{
+    if(!isTrend(e))return;
+    const x=getSnapshot(e),on=active(e);
+    const score=!on?"일시정지":!x?"계산 대기":`<strong style="color:${gradeColor(x.score)}">${grade(x.score)} ${x.score}점</strong> ${x.delta>0?"▲":x.delta<0?"▼":"—"}${Math.abs(x.delta)}`;
+    const opts=Object.values({...modes,...e.alerts});
+    const bell=!on||opts.every(v=>v==="off")?"꺼짐":opts.includes("sound")?"🔔":"🔕";
+    html+=`<div class="asset"><button class="asset-body" onclick="editTrend(${i})">
+      <span><b>${escapeHtml(displayName(e))}</b><small>${escapeHtml(e.code)} · ${investment[e.profile]}</small></span>
+      <span>${score}<small>${x&&on?escapeHtml(timeLabel(x)):"설정 보기"}</small></span></button>
+      <button class="secondary switch" onclick="toggleTrend(${i})" aria-label="${escapeHtml(e.code)} ${on?"일시정지":"다시 켜기"}" title="${on?"일시정지":"다시 켜기"}">${bell}</button></div>`;
+  });
+  byId("trend-items").innerHTML=html||'<p class="help">종목 추가에서 종합 알림을 선택하세요.</p>';
+  const restored=previous.some(active);
+  byId("archive").innerHTML=previous.length?`<details><summary>기존 일봉 ${previous.length}개 · ${restored?"사용 중":"보관 중"}</summary>
+    <p class="help">${previous.map(e=>escapeHtml(displayName(e)+" "+e.ma_period+"일선")).join(" · ")}</p>
+    <button class="secondary" onclick="switchRules(${!restored})">${restored?"종합 알림으로 돌아가기":"기존 일봉으로 복구"}</button></details>`:"";
+}
+
+async function removeTrend(){
+  const {idx,original,sha}=currentTrend;
+  if(sha!==_fileSha||JSON.stringify(_currentWatchlist[idx])!==original)return;
+  if(!confirm(displayName(_currentWatchlist[idx])+" 종합 알림을 삭제할까요? 보관한 일봉은 유지됩니다."))return;
+  byId("trend-editor").close();
+  await commitList(_currentWatchlist.filter((_,i)=>i!==idx),"Remove combined trend rule");
+}
+
 function isMA(e) {
   return e.ma_unit !== "price" && !e.ma_long_period && (!e.strategy || e.strategy === "ma");
 }
@@ -412,6 +628,7 @@ function saveConfig() {
   localStorage.setItem("gh_repo", repo);
   localStorage.setItem("gh_pat", pat);
   showStatus("config-status", "✅ 설정 저장됨", "ok");
+  loadWatchlist();
 }
 
 async function testConnection() {
@@ -494,6 +711,7 @@ const MARKET_BADGES = { kr: "🇰🇷", us: "🇺🇸", crypto: "₿" };
 const UNIT_LABELS = { "5m": "5분봉", "15m": "15분봉", "30m": "30분봉", hour: "시간봉", day: "일봉", week: "주봉", month: "월봉", price: "가격" };
 
 function formatEntry(e) {
+  if(isTrend(e))return "종합 추세 · "+investment[e.profile];
   const market = e.market || "kr";
   const unit = e.ma_unit || "day";
   const unitLabel = UNIT_LABELS[unit] || unit;
@@ -520,11 +738,11 @@ function formatEntry(e) {
 let _fileSha = null;  // GitHub API 업데이트에 필요
 
 async function fetchWatchlistFile() {
-  const cfg = getConfig();
-  if (!cfg) return null;
+  const cfg = localStorage.getItem("gh_pat")?getConfig():{owner:"stockfish-ma",repo:"my_stock_alert"};
+  if(!cfg) return null;
   const url = `https://api.github.com/repos/${cfg.owner}/${cfg.repo}/contents/watchlist.json`;
   const r = await fetch(url, {
-    headers: { Authorization: `token ${cfg.pat}` }
+    cache:"no-store", headers: cfg.pat?{ Authorization: `token ${cfg.pat}` }:{}
   });
   if (r.status === 404) {
     // 파일이 없으면 새로 만들 거니까 빈 배열
@@ -545,7 +763,7 @@ async function fetchWatchlistFile() {
 
 async function saveWatchlistFile(watchlist, message) {
   const cfg = getConfig();
-  if (!cfg) return false;
+  if (!cfg) throw new Error("GitHub 설정이 필요합니다.");
   const url = `https://api.github.com/repos/${cfg.owner}/${cfg.repo}/contents/watchlist.json`;
   const content = JSON.stringify(watchlist, null, 2);
   // base64 인코딩 (UTF-8 처리)
@@ -580,27 +798,33 @@ let _currentWatchlist = [];
 async function loadWatchlist() {
   showStatus("list-status", "불러오는 중...", "info");
   try {
-    _currentWatchlist = await fetchWatchlistFile();
+    await loadScores();
+    const files=[await fetchWatchlistFile()];
+    if(!Array.isArray(files[0]))return;
+    _currentWatchlist=files[0];
     renderWatchlist();
-    showStatus("list-status", `✅ ${_currentWatchlist.length}개 항목 로드됨`, "ok");
+    byId("list-status").replaceChildren();
   } catch (e) {
     showStatus("list-status", `❌ ${e.message}`, "err");
   }
 }
 
 function renderWatchlist() {
+  drawTrends();
+  const count=_currentWatchlist.filter(e=>!isTrend(e)&&active(e)).length;
   const container = document.getElementById("list-container");
   document.getElementById("list-count").textContent =
-    _currentWatchlist.length > 0 ? `(${_currentWatchlist.length}개)` : "";
+    `(${count}개)`;
 
-  if (!_currentWatchlist.length) {
-    container.innerHTML = '<div class="empty">워치리스트가 비어있습니다.<br>위에서 종목 추가하세요.</div>';
+  if (!count) {
+    container.innerHTML = '<div class="empty">사용 중인 개별 신호가 없어요.</div>';
     return;
   }
 
   // 종목별로 그룹화
   const groups = {};
   _currentWatchlist.forEach((e, idx) => {
+    if(isTrend(e)||!active(e))return;
     const key = `${e.market}:${e.code}`;
     if (!groups[key]) groups[key] = { market: e.market, code: e.code, name: e.name, items: [] };
     groups[key].items.push({ entry: e, idx });
@@ -655,9 +879,9 @@ async function addEntry() {
   code = normalizeCode(code, market);
   const name = document.getElementById("name").value.trim() || code;
   const unit = document.getElementById("unit").value;
-  const strategy = document.getElementById("strategy").value;
+  const strategy = byId("setup").value==="trend"?"trend":byId("strategy").value;
 
-  if (!strategy.startsWith("price_") && ["5m","15m","30m","hour"].includes(unit)) {
+  if (strategy==="trend" || (!strategy.startsWith("price_") && ["5m","15m","30m","hour"].includes(unit))) {
     const valid = {kr: /^[0-9A-Z]{6}$/, us: /^[A-Z0-9][A-Z0-9.-]{0,14}$/, crypto: /^(KRW|BTC|USDT)-[A-Z0-9]{1,20}$/};
     if (!valid[market].test(code)) {
       showStatus("add-status", "마켓과 종목 코드를 확인하세요. 예) 005930, AAPL, KRW-BTC", "err");
@@ -677,7 +901,10 @@ async function addEntry() {
   const newEntries = [];
   const baseEntry = { market, code, name };
 
-  if (strategy === "ma") {
+  if(strategy==="trend"){
+    const p=byId("new-profile").value;
+    newEntries.push({...baseEntry,strategy:"trend",ma_unit:"trend",profile:p==="auto"?infer(market,code):p});
+  } else if (strategy === "ma") {
     const period = Number(document.getElementById("ma-period").value);
     if (!Number.isInteger(period) || period < 2 || period > 500) { showStatus("add-status", "이평선 기간은 2~500 사이의 정수로 입력하세요", "err"); return; }
     newEntries.push({ ...baseEntry, ma_unit: unit, ma_period: period, ...readOptions("ma-new") });
@@ -767,6 +994,7 @@ function isSameEntry(a, b) {
 
 async function deleteEntry(idx) {
   if (!confirm(`정말 삭제하시겠습니까?\n${formatEntry(_currentWatchlist[idx])}`)) return;
+  if(!getConfig())return;
   const removed = _currentWatchlist[idx];
   _currentWatchlist.splice(idx, 1);
   try {
@@ -786,12 +1014,8 @@ window.addEventListener("DOMContentLoaded", () => {
   loadConfig();
   optionFields("ma-new");
   updateStrategyForm();
-  // 설정이 다 있으면 자동 로드
-  if (localStorage.getItem("gh_pat")) {
-    loadWatchlist();
-  } else {
-    document.getElementById("config-section").open = true;
-  }
+  updatePanels();
+  loadWatchlist();
 });
 </script>
 

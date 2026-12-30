@@ -3,126 +3,218 @@
     "market": "kr",
     "code": "000660",
     "name": "000660",
-    "ma_unit": "day",
-    "ma_period": 60
+    "ma_unit": "trend",
+    "strategy": "trend",
+    "profile": "stock"
+  },
+  {
+    "market": "kr",
+    "code": "005930",
+    "name": "005930",
+    "ma_unit": "trend",
+    "strategy": "trend",
+    "profile": "stock"
+  },
+  {
+    "market": "us",
+    "code": "NVDA",
+    "name": "NVDA",
+    "ma_unit": "trend",
+    "strategy": "trend",
+    "profile": "stock"
+  },
+  {
+    "market": "crypto",
+    "code": "KRW-BTC",
+    "name": "KRW-BTC",
+    "ma_unit": "trend",
+    "strategy": "trend",
+    "profile": "crypto"
+  },
+  {
+    "market": "us",
+    "code": "GOOGL",
+    "name": "GOOGL",
+    "ma_unit": "trend",
+    "strategy": "trend",
+    "profile": "stock"
+  },
+  {
+    "market": "us",
+    "code": "TSM",
+    "name": "TSM",
+    "ma_unit": "trend",
+    "strategy": "trend",
+    "profile": "stock"
+  },
+  {
+    "market": "us",
+    "code": "QQQ",
+    "name": "QQQ",
+    "ma_unit": "trend",
+    "strategy": "trend",
+    "profile": "index"
   },
   {
     "market": "kr",
     "code": "000660",
     "name": "000660",
     "ma_unit": "day",
-    "ma_period": 120
+    "ma_period": 60,
+    "enabled": false,
+    "archived": true
+  },
+  {
+    "market": "kr",
+    "code": "000660",
+    "name": "000660",
+    "ma_unit": "day",
+    "ma_period": 120,
+    "enabled": false,
+    "archived": true
   },
   {
     "market": "kr",
     "code": "005930",
     "name": "005930",
     "ma_unit": "day",
-    "ma_period": 60
+    "ma_period": 60,
+    "enabled": false,
+    "archived": true
   },
   {
     "market": "kr",
     "code": "005930",
     "name": "005930",
     "ma_unit": "day",
-    "ma_period": 120
+    "ma_period": 120,
+    "enabled": false,
+    "archived": true
   },
   {
     "market": "us",
     "code": "NVDA",
     "name": "NVDA",
     "ma_unit": "day",
-    "ma_period": 60
+    "ma_period": 60,
+    "enabled": false,
+    "archived": true
   },
   {
     "market": "us",
     "code": "NVDA",
     "name": "NVDA",
     "ma_unit": "day",
-    "ma_period": 120
+    "ma_period": 120,
+    "enabled": false,
+    "archived": true
   },
   {
     "market": "crypto",
     "code": "KRW-BTC",
     "name": "KRW-BTC",
     "ma_unit": "day",
-    "ma_period": 20
+    "ma_period": 20,
+    "enabled": false,
+    "archived": true
   },
   {
     "market": "crypto",
     "code": "KRW-BTC",
     "name": "KRW-BTC",
     "ma_unit": "day",
-    "ma_period": 60
+    "ma_period": 60,
+    "enabled": false,
+    "archived": true
   },
   {
     "market": "crypto",
     "code": "KRW-BTC",
     "name": "KRW-BTC",
     "ma_unit": "day",
-    "ma_period": 120
+    "ma_period": 120,
+    "enabled": false,
+    "archived": true
   },
   {
     "market": "us",
     "code": "GOOGL",
     "name": "GOOGL",
     "ma_unit": "day",
-    "ma_period": 20
+    "ma_period": 20,
+    "enabled": false,
+    "archived": true
   },
   {
     "market": "us",
     "code": "GOOGL",
     "name": "GOOGL",
     "ma_unit": "day",
-    "ma_period": 60
+    "ma_period": 60,
+    "enabled": false,
+    "archived": true
   },
   {
     "market": "us",
     "code": "GOOGL",
     "name": "GOOGL",
     "ma_unit": "day",
-    "ma_period": 120
+    "ma_period": 120,
+    "enabled": false,
+    "archived": true
   },
   {
     "market": "us",
     "code": "TSM",
     "name": "TSM",
     "ma_unit": "day",
-    "ma_period": 20
+    "ma_period": 20,
+    "enabled": false,
+    "archived": true
   },
   {
     "market": "us",
     "code": "TSM",
     "name": "TSM",
     "ma_unit": "day",
-    "ma_period": 60
+    "ma_period": 60,
+    "enabled": false,
+    "archived": true
   },
   {
     "market": "us",
     "code": "TSM",
     "name": "TSM",
     "ma_unit": "day",
-    "ma_period": 120
+    "ma_period": 120,
+    "enabled": false,
+    "archived": true
   },
   {
     "market": "us",
     "code": "QQQ",
     "name": "QQQ",
     "ma_unit": "day",
-    "ma_period": 20
+    "ma_period": 20,
+    "enabled": false,
+    "archived": true
   },
   {
     "market": "us",
     "code": "QQQ",
     "name": "QQQ",
     "ma_unit": "day",
-    "ma_period": 60
+    "ma_period": 60,
+    "enabled": false,
+    "archived": true
   },
   {
     "market": "us",
     "code": "QQQ",
     "name": "QQQ",
     "ma_unit": "day",
-    "ma_period": 120
+    "ma_period": 120,
+    "enabled": false,
+    "archived": true
   }
 ]

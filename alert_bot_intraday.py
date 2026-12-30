@@ -7,6 +7,7 @@ The existing daily/news workflows remain untouched.
 from __future__ import annotations
 
 import argparse
+from trend_engine import profiles
 from alert_rules import (
     minimum_bars, ma_event, trend, ma_messages, explain_signal, telegram_payload,
     caption, symbol, money, indicator_context, TREND_HISTORY,
@@ -75,14 +76,16 @@ def market_preflight(market, now):
 
 
 def preflight():
-    entries = intraday_entries(load_watchlist())
+    watch = load_watchlist()
+    entries = intraday_entries(watch)
+    combined = profiles(watch)
     now = now_utc()
-    active = any(market_preflight(e.get("market", "kr"), now) for e in entries)
+    active = bool(combined) or any(market_preflight(e.get("market", "kr"), now) for e in entries)
     dest = os.getenv("GITHUB_OUTPUT")
     if dest:
         with open(dest, "a", encoding="utf-8") as out:
             out.write(f"active={str(active).lower()}\n")
-    summary = f"등록 조건 {len(entries)}개 · " + ("검사 대상 있음" if active else "검사 대상 없음 또는 장외")
+    summary = f"등록 조건 {len(entries)+len(combined)}개 · " + ("검사 대상 있음" if active else "검사 대상 없음 또는 장외")
     log(summary)
     if os.getenv("GITHUB_STEP_SUMMARY"):
         with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as out:
@@ -556,13 +559,13 @@ class MarketData:
                 out.append([end, *vals])
         return merge_records([], out, max(count, 2))
 
-    def send(self, message):
+    def send(self, message, *, silent=False):
         token, chat = os.getenv("TELEGRAM_TOKEN", ""), os.getenv("TELEGRAM_CHAT_ID", "")
         if not token or not chat:
             raise APIError("Telegram secrets missing")
         try:
             r = self.request("POST", f"https://api.telegram.org/bot{token}/sendMessage",
-                             json=telegram_payload(chat, message))
+                             json={**telegram_payload(chat, message), **({"disable_notification": True} if silent else {})})
             if not r.get("ok"):
                 return False
             time.sleep(0.35)
@@ -573,8 +576,10 @@ class MarketData:
 
 def run():
     now = now_utc()
-    entries = intraday_entries(load_watchlist())
-    if not entries:
+    watch = load_watchlist()
+    entries = intraday_entries(watch)
+    combined = profiles(watch)
+    if not entries and not combined:
         log("분봉·시간봉 조건 없음")
         return 0
     import exchange_calendars as xc
@@ -606,10 +611,17 @@ def run():
     count = 0
     # Keep state bounded and remove old settings/removed symbols.
     state["watermarks"] = {k: v for k, v in state["watermarks"].items() if k in valid_keys}
-    kr_codes = {str(e["code"]).upper() for e in entries if e.get("market", "kr") == "kr"}
+    kr_codes = {str(e["code"]).upper() for e in entries+combined if e.get("market", "kr") == "kr"}
     for key in ("kr_history", "kr_today"):
         state[key] = {k: v for k, v in state[key].items() if k in kr_codes}
     try:
+        if combined:
+            from trend_feed import scan
+            delivered, problems = scan(combined, api, state, now, sys.modules[__name__])
+            count += delivered
+            errors += problems
+        else:
+            state.pop("trend", None)
         for (market, code), items in sorted(by_asset.items()):
             session = sessions.get(market)
             by_unit = defaultdict(list)
@@ -677,7 +689,7 @@ def run():
                     time.sleep(0.55)
     finally:
         save_state(state)
-    log(f"분봉 검사 완료: {len(by_asset)}종목, 알림 {count}개, 오류 {errors}개")
+    log(f"검사 완료: 종합 {len(combined)}종목 · 개별 분봉 {len(by_asset)}종목, 알림 {count}개, 오류 {errors}개")
     return 1 if errors else 0
 
 

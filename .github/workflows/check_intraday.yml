@@ -10,12 +10,15 @@ on:
     paths:
       - '.github/workflows/check_intraday.yml'
       - 'alert_bot_intraday.py'
+      - 'trend_engine.py'
+      - 'trend_feed.py'
+      - 'publish_trends.py'
       - 'requirements-intraday.txt'
       - 'tests/test_intraday.py'
       - 'watchlist.json'
 
 permissions:
-  contents: read
+  contents: write
 
 concurrency:
   group: intraday-alert-state
@@ -50,7 +53,7 @@ jobs:
         if: github.event_name != 'schedule'
         run: |
           python -c "import requests, yfinance, cryptography, exchange_calendars as xc; xc.get_calendar('XKRX'); xc.get_calendar('XNYS')"
-          python -m unittest discover -s tests -p test_intraday.py -v
+          python -m unittest discover -s tests -v
 
       - name: Restore checkpoint
         if: steps.preflight.outputs.active == 'true'
@@ -77,3 +80,9 @@ jobs:
         with:
           path: .intraday_state/state.json
           key: intraday-state-v1-${{ github.run_id }}-${{ github.run_attempt }}
+
+      - name: Publish scores for the watchlist (trend-status branch)
+        if: always() && steps.preflight.outputs.active == 'true' && hashFiles('.intraday_state/state.json') != ''
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python publish_trends.py
