@@ -33,3 +33,84 @@ jobs:
         run: |
           python -m pip install requests pandas cryptography
           python -m unittest discover -s tests -v
+      - name: Verify all eight score components against the Dec 22 BTC breakout
+        if: github.event_name == 'push' && github.event.before == '95f0126b81069a93b249285ae3cbaa0573a15ba5' && github.run_attempt == 1
+        run: |
+          python - <<'PY'
+          from datetime import datetime, timezone
+          from pathlib import Path
+          import alert_bot_daily as d
+          df = d.upbit_fetch("KRW-BTC", min_bars=122, now=datetime(2026,12,23,0,1,tzinfo=timezone.utc)).tail(122)
+          assert len(df)==122 and str(df.index[-1].date())=="2026-12-22"
+          rules = [r for r in d.load_watchlist() if r.get("code")=="KRW-BTC" and r.get("ma_unit")=="day" and r.get("ma_period")==20 and not r.get("strategy")]
+          assert len(rules)==1
+          messages, missing = d.collect_messages(rules,df)
+          assert len(messages)==1 and not missing
+          lines = messages[0].splitlines()
+          assert lines[0]=="🟢 비트코인 · 20일선 상향 돌파" and "64,795,000원" in lines[2]
+          from math import tanh, isclose
+          from statistics import fmean
+          from alert_rules import score_parts, calc_rsi, volume_ratio
+          c=df.close.tolist()
+          h=df.high.tolist()
+          l=df.low.tolist()
+          v=df.volume.tolist()
+          scale=fmean(max(h[j]-l[j],abs(h[j]-c[j-1]),abs(l[j]-c[j-1])) for j in range(-15,-1))
+          a,b,z=(fmean(c[-n:]) for n in (20,60,120))
+          assert a<b<z and a==63392150
+          strength=tanh((c[-1]-a)/scale)
+          delta=[c[j]-c[j-1] for j in range(-14,0)]
+          rsi=100*sum(max(0,x) for x in delta)/sum(abs(x) for x in delta)
+          expected=dict(
+              breakout=25*strength,
+              volume=15*strength*min(1,v[-1]/(2*fmean(v[-21:-1]))),
+              position=10*(2*c[-1]-h[-1]-l[-1])/max(h[-1]-l[-1],scale/4),
+              slope=10*tanh((a-fmean(c[-25:-5]))/scale),
+              ma20_60=12*tanh((a-b)/(2*scale)),
+              ma20_120=10*tanh((a-z)/(2*scale)),
+              ma60_120=8*tanh((b-z)/(2*scale)),
+              rsi=max(-10,min(10,(rsi-50)/3)))
+          actual=score_parts(df,c[-1]-a,volume_ratio(df.volume,len(df)-1),calc_rsi(df))
+          assert expected.keys()==actual.keys() and all(isclose(actual[k],v,abs_tol=1e-7) for k,v in expected.items())
+          buy=sum(max(x,0) for x in expected.values())
+          sell=sum(max(-x,0) for x in expected.values())
+          assert lines[1]==f"🟢 매수 {buy:.1f}점  │  🔴 매도 {sell:.1f}점"
+          assert "역배열 120>60>20" in messages[0]
+          print("Verified components", {k:round(v,3) for k,v in expected.items()})
+          print("Verified score",lines[1])
+          assert "63,392,150원" in lines[3] and "2.21% 위" in lines[4] and "2026-12-22" in lines[-1]
+          assert "📌 역배열 속 반등 · 평균 대비 거래량 −31%" in lines
+          assert "상승 전환은 아직 불분명해요." in lines
+          assert "거래량 0.69배" in messages[0] and "RSI(14) 52.1" in messages[0]
+          lines[0] += " (재전송)"
+          msg = "\n".join(lines)
+          html = d.telegram_payload("", msg)["text"]
+          assert html.count("<b>")==4 and "<blockquote>" in html
+          Path("btc-replay.txt").write_text(msg, encoding="utf-8")
+          PY
+      - name: Deliver one requested historical alert without retries
+        if: github.event_name == 'push' && github.event.before == '95f0126b81069a93b249285ae3cbaa0573a15ba5' && github.run_attempt == 1
+        env:
+          TELEGRAM_TOKEN: ${{ secrets.TELEGRAM_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+        run: |
+          python - <<'PY'
+          from pathlib import Path
+          import alert_bot_daily as d
+          assert d.TELEGRAM_TOKEN and d.TELEGRAM_CHAT_ID
+          payload=d.telegram_payload(d.TELEGRAM_CHAT_ID,Path("btc-replay.txt").read_text(encoding="utf8"))
+          try:
+              response=d.requests.post("https://api.telegram.org/bot"+d.TELEGRAM_TOKEN+"/sendMessage",
+                                       data=payload,timeout=20,allow_redirects=False)
+              result=response.json()
+          except Exception:
+              raise SystemExit("Delivery unknown, no retry") from None
+          if not result.get("ok") or not result["result"].get("message_id"):
+              raise SystemExit(f"Delivery not confirmed, HTTP {response.status_code}")
+          msg=result["result"]
+          when=d.datetime.fromtimestamp(msg["date"],d.timezone(d.timedelta(hours=9)))
+          types=[e["type"] for e in msg.get("entities",[])]
+          print("Score line confirmed", Path("btc-replay.txt").read_text(encoding="utf8").splitlines()[1] in msg["text"])
+          print("Summary present", "역배열 속 반등 · 평균 대비 거래량 −31%" in msg["text"] and "상승 전환은 아직 불분명해요." in msg["text"])
+          print("Delivered single historical MA alert",when.strftime("%Y-%m-%d %H:%M:%S KST"),"bold",types.count("bold"),"quote",types.count("blockquote"))
+          PY
