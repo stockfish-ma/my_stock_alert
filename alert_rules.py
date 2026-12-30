@@ -171,6 +171,75 @@ def symbol(entry):
     return " ".join(str(name).split())[:24]
 
 
+def context_summary(kinds, alignment, ratio=None, rsi=None):
+    """One or two lines from this closed bar, without forecasting the next one."""
+    kinds = set(kinds)
+    up = kinds == {"up"}
+    down = kinds == {"down"}
+    opposed = (up and alignment == "역배열") or (down and alignment == "정배열")
+    if len(kinds) != 1:
+        lead = "이평선마다 신호가 달라요."
+    elif "touch" in kinds:
+        lead = "종가가 선에 닿아 방향은 아직 불분명해요."
+    elif "near" in kinds:
+        lead = "이평선에 가까워졌지만 아직 넘지 않았어요."
+    elif "band" in kinds:
+        lead = "밴드에 닿은 것만으로 반전을 판단하긴 일러요."
+    elif up:
+        lead = {"역배열": "역배열 속 반등 신호예요.",
+                "정배열": "상승 신호와 정배열이 같은 방향이에요.",
+                "혼조": "상승 신호가 나왔지만 이평선은 혼조예요."}.get(alignment, "상승 쪽 신호가 나왔어요.")
+    elif down:
+        lead = {"정배열": "정배열 속 조정 신호예요.",
+                "역배열": "하락 신호와 역배열이 같은 방향이에요.",
+                "혼조": "하락 신호가 나왔지만 이평선은 혼조예요."}.get(alignment, "하락 쪽 신호가 나왔어요.")
+    else:
+        return ""
+
+    change = None
+    if ratio is not None and isfinite(ratio) and ratio >= 0:
+        # Use the same rounding as the displayed volume multiple.
+        change = round(float(f"{ratio:.2f}") * 100) - 100
+    if opposed:
+        direction = "상승" if up else "하락"
+        setup = "역배열 속 반등" if up else "정배열 속 조정"
+        if change:
+            sign = "−" if change < 0 else "+"
+            lead = f"{setup} · 평균 대비 거래량 {sign}{abs(change)}%"
+        return lead + f"\n{direction} 전환은 아직 불분명해요."
+    if rsi is not None and isfinite(rsi):
+        if rsi >= 70:
+            return lead + "\nRSI는 과매수 구간이에요."
+        if rsi <= 30:
+            return lead + "\nRSI는 과매도 구간이에요."
+    if change is not None and change != 0:
+        level = "많아요" if change > 0 else "적어요"
+        return lead + f"\n거래량은 평균보다 {abs(change)}% {level}."
+    return lead
+
+
+def indicator_summary(signal, frame, rsi=None):
+    if "BB" in signal:
+        kind = "band"
+    elif "골든" in signal or "상향" in signal:
+        kind = "up"
+    elif "데드" in signal or "하향" in signal:
+        kind = "down"
+    else:
+        return ""
+    ratio = volume_ratio(frame["volume"], len(frame) - 1)
+    return context_summary([kind], trend(frame["close"]), ratio, rsi)
+
+
+def ma_summary(batch, alignment, rsi):
+    kinds = {"상향 돌파":"up", "하향 이탈":"down", "근접":"near"}
+    directions = ["touch" if e.close == e.average else kinds[e.signal] for e in batch]
+    # Confirmation can use the prior bar's volume. Never mix different measurement times.
+    samples = {(event.confirmed, event.volume) for event in batch}
+    ratio = batch[0].volume if len(samples) == 1 else None
+    return context_summary(directions, alignment, ratio, rsi)
+
+
 def telegram_payload(chat, text):
     """Keep watchlist strings as plain text. Only our own markup reaches Telegram."""
     lines = escape(text, quote=False).splitlines()
@@ -179,6 +248,8 @@ def telegram_payload(chat, text):
     for i, line in enumerate(lines[1:], 1):
         if line.startswith("종가  "):
             lines[i] = f"종가  <b>{line[4:]}</b>"
+        elif line.startswith("📌 "):
+            lines[i] = f"<b>{line}</b>"
         elif line.startswith("💡 "):
             lines[i] = f"<blockquote>{line[2:]}</blockquote>"
     return {"chat_id": chat, "text": "\n".join(lines), "parse_mode": "HTML"}
@@ -189,7 +260,7 @@ def caption(entry, unit_label, stamp):
     return " · ".join(([code] if symbol(entry) != code else []) + [unit_label, stamp])
 
 
-def ma_messages(events, unit_label, stamp, extras=""):
+def ma_messages(events, unit_label, stamp, extras="", rsi=None):
     """Group the signals for one asset and closed candle without repeating shared metrics."""
     groups = {}
     for idx, (entry, event, alignment) in enumerate(events):
@@ -239,5 +310,6 @@ def ma_messages(events, unit_label, stamp, extras=""):
                 lines.append("  ·  ".join(stats))
             if extras:
                 lines.append(extras)
+            lines.append("📌 " + ma_summary(batch, alignment if show else None, rsi))
             lines.append(caption(entry, unit_label, stamp))
             yield "\n".join(lines)

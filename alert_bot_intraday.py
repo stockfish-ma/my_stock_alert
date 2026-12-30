@@ -7,7 +7,7 @@ The existing daily/news workflows remain untouched.
 from __future__ import annotations
 
 import argparse
-from alert_rules import minimum_bars, ma_event, trend, ma_messages, explain_signal, telegram_payload, caption, symbol, money
+from alert_rules import minimum_bars, ma_event, trend, ma_messages, explain_signal, telegram_payload, caption, symbol, money, indicator_summary
 import base64
 from collections import defaultdict
 from datetime import datetime, timedelta, timezone
@@ -271,7 +271,7 @@ def signals(rows, strategy, params):
     return df
 
 
-def format_message(e, strategy, params, row):
+def format_message(e, strategy, params, row, frame=None):
     t = datetime.fromtimestamp(int(row["end"]), UTC).astimezone(KST)
     icon, signal = row["signal"].split(" ", 1)
     unit = LABELS[e["ma_unit"]]
@@ -280,6 +280,7 @@ def format_message(e, strategy, params, row):
                        f"종가  {money(e, row['close'])}",
                        f"{label}  {row['detail']}" if strategy == "cross" else row["detail"],
                        "💡 " + explain_signal(row["signal"]),
+                       *(["📌 " + indicator_summary(row["signal"], frame)] if frame is not None else []),
                        caption(e, unit, f"{t:%Y-%m-%d %H:%M} KST")])
 
 
@@ -359,7 +360,7 @@ def evaluate_entry(e, rows, state, now, send):
         if stamp <= int(marks[key]):
             continue
         if idx >= history_needed(strat, params) - 1 and stamp >= epoch(now - timedelta(hours=CATCHUP_HOURS)) and row["signal"]:
-            if not send(format_message(e, strat, params, row)):
+            if not send(format_message(e, strat, params, row, df.iloc[:idx+1])):
                 raise RuntimeError("Telegram sending failed (retry next run)")
             count += 1
         marks[key] = stamp

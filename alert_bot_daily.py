@@ -20,7 +20,7 @@ import time
 import requests
 import pandas as pd
 from datetime import datetime, timedelta, timezone
-from alert_rules import minimum_bars, ma_event, trend, ma_messages, explain_signal, telegram_payload, caption, symbol, money
+from alert_rules import minimum_bars, ma_event, trend, ma_messages, explain_signal, telegram_payload, caption, symbol, money, indicator_summary
 from pathlib import Path
 
 # ==================== 설정 ====================
@@ -247,7 +247,7 @@ def calc_rsi(df, period=14):
     avg_gain = gain.rolling(period).mean()
     avg_loss = loss.rolling(period).mean()
     if avg_loss.iloc[-1] == 0:
-        return 100.0
+        return 100.0 if avg_gain.iloc[-1] > 0 else None
     rs = avg_gain.iloc[-1] / avg_loss.iloc[-1]
     rsi = 100 - (100 / (1 + rs))
     return float(rsi) if not pd.isna(rsi) else None
@@ -497,6 +497,7 @@ def check_entry(entry, df, market, code, name):
         f"{icon} {symbol(entry)} · {label}",
         f"종가  {money(entry, info['close'])}", detail,
         "💡 " + explain_signal(sig), build_extras_text(df),
+        "📌 " + indicator_summary(sig, df, calc_rsi(df)),
         caption(entry, unit_label, frame_date(df))
     ]))
 
@@ -622,7 +623,7 @@ def collect_messages(rules, frame):
             messages.append(msg)
     if events:
         messages.extend(ma_messages(events, UNIT_LABELS[unit], frame_date(frame),
-                                    build_extras_text(frame, include_volume=False)))
+                                    build_extras_text(frame, include_volume=False), rsi=calc_rsi(frame)))
     return messages, insufficient
 
 

@@ -10,7 +10,7 @@ except ModuleNotFoundError:
     sys.modules["requests"] = Mock()
 import alert_bot_daily as daily
 import alert_bot_intraday as intra
-from alert_rules import ma_event, trend, telegram_payload, money
+from alert_rules import ma_event, trend, telegram_payload, money, context_summary, ma_summary, MAEvent
 
 UTC = timezone.utc
 NOW = datetime(2026,12,30,0,17,tzinfo=UTC)
@@ -137,6 +137,7 @@ class Daily(unittest.TestCase):
         send.assert_called_once()
         self.assertIn("120봉선",send.call_args.args[0])
         self.assertIn("60봉선",send.call_args.args[0])
+        self.assertEqual(send.call_args.args[0].count("📌"),1)
 
     def test_explanations(self):
         up = ma_event(BASE,frame([100]*119+[90,105]))
@@ -178,8 +179,9 @@ class Daily(unittest.TestCase):
         self.assertIn("1.00% 위",lines[3])
         self.assertIn("거래량 1.00배",lines[4])
         self.assertIn("RSI",lines[5])
-        self.assertIn("KRW-BTC · 일봉 · 2026-12-29",lines[6])
-        self.assertEqual(len(lines),7)
+        self.assertTrue(lines[6].startswith("📌 "))
+        self.assertIn("KRW-BTC · 일봉 · 2026-12-29",lines[-1])
+        self.assertIn(len(lines),(8,9))
         html = telegram_payload("demo",messages[0])["text"]
         self.assertTrue(html.startswith("<b>"+lines[0]+"</b>"))
         self.assertIn("<blockquote>",html)
@@ -193,6 +195,7 @@ class Daily(unittest.TestCase):
         for part in ("\n20일선","\n60일선","\n120일선","종가  ","거래량","RSI","💡"):
             self.assertEqual(msgs[0].count(part),1)
         self.assertEqual(msgs[0].count("5.00% 위"),3)
+        self.assertEqual(msgs[0].count("📌"),1)
 
     def test_telegram_html_preserves_watchlist_text(self):
         e = dict(BASE,name="A&B <i>name</i>\\nline")
@@ -214,6 +217,7 @@ class Daily(unittest.TestCase):
             msgs,_ = daily.collect_messages([dict(BASE,**opts)],prices)
             self.assertIn(signal,msgs[0].splitlines()[0])
             self.assertIn("💡",msgs[0])
+            self.assertIn("📌",msgs[0])
         msg = intra.format_message(dict(BASE,ma_unit="hour"),"macd",(12,26,9),
                                    dict(signal="🟡 MACD 골든크로스",end=NOW.timestamp(),close=105,detail="MACD"))
         self.assertIn("시간봉 MACD 골든크로스",msg)
@@ -231,6 +235,42 @@ class Daily(unittest.TestCase):
             self.assertTrue(bot.send(msg))
             self.assertEqual(post.call_args.kwargs["data"],bot.request.call_args.kwargs["json"])
             self.assertIn("&amp;",post.call_args.kwargs["data"]["text"])
+
+    def test_btc_rebound_in_bearish_alignment(self):
+        rules = [dict(BASE, code="KRW-BTC",market="crypto",ma_period=20)]
+        prices = [150]*60+[120]*40+[100]*20+[90,105]
+        df = frame(prices, [100]*121+[69])
+        messages, errors = daily.collect_messages(rules,df)
+        self.assertFalse(errors)
+        self.assertEqual(len(messages),1)
+        text = messages[0]
+        self.assertIn("📌 역배열 속 반등 · 평균 대비 거래량 −31%\n상승 전환은 아직 불분명해요.",text)
+        self.assertIn("<b>📌 역배열 속 반등",telegram_payload("demo",text)["text"])
+        self.assertEqual(text.count("📌"),1)
+
+    def test_summary_trend_and_volume(self):
+        self.assertIn("정배열 속 조정", context_summary(["down"],"정배열",1.511))
+        self.assertIn("+51%", context_summary(["down"],"정배열",1.511))
+        self.assertIn("혼조", context_summary(["up"],"혼조",1))
+        self.assertIn("과매수", context_summary(["up"],"정배열",1.5,70))
+        self.assertIn("과매도", context_summary(["down"],"역배열",0.8,30))
+        self.assertNotIn("배열",context_summary(["down"],None))
+        self.assertNotIn("배열",context_summary(["up"],"이력 부족"))
+        self.assertNotIn("거래량",context_summary(["up"],"역배열",float("nan")))
+        self.assertIsNone(daily.calc_rsi(frame([100]*22)))
+
+    def test_grouped_summary_has_no_conflicting_claims(self):
+        up=MAEvent(20,"상향 돌파",98,100,0.69,False)
+        down=MAEvent(60,"하향 이탈",103,100,1.55,True)
+        text = ma_summary([up,down],"정배열",None)
+        self.assertIn("달라요",text)
+        self.assertNotIn("거래량",text)
+        self.assertIn("닿아",ma_summary([MAEvent(20,"상향 돌파",100,100,None,False)],"역배열",None))
+        for kind in ("near","touch","band","up","down"):
+            for alignment in ("정배열","역배열","혼조",None):
+                part = context_summary([kind],alignment,0.69,52.1)
+                self.assertTrue(1 <= len(part.splitlines()) <= 2)
+                self.assertNotIn("매수하세요",part)
 
 if __name__ == "__main__":
     unittest.main()
