@@ -20,7 +20,10 @@ import time
 import requests
 import pandas as pd
 from datetime import datetime, timedelta, timezone
-from alert_rules import minimum_bars, ma_event, trend, ma_messages, explain_signal, telegram_payload, caption, symbol, money, indicator_summary
+from alert_rules import (
+    minimum_bars, ma_event, trend, ma_messages, explain_signal, telegram_payload,
+    caption, symbol, money, indicator_context, calc_rsi,
+)
 from pathlib import Path
 
 # ==================== 설정 ====================
@@ -236,22 +239,6 @@ def upbit_fetch(market_code, period_unit="day", min_bars=121, now=None):
 
 
 # ==================== 신호 검출 ====================
-
-def calc_rsi(df, period=14):
-    """RSI 계산. 마지막 값만 반환."""
-    if df.empty or len(df) < period + 1:
-        return None
-    delta = df["close"].diff()
-    gain = delta.clip(lower=0)
-    loss = -delta.clip(upper=0)
-    avg_gain = gain.rolling(period).mean()
-    avg_loss = loss.rolling(period).mean()
-    if avg_loss.iloc[-1] == 0:
-        return 100.0 if avg_gain.iloc[-1] > 0 else None
-    rs = avg_gain.iloc[-1] / avg_loss.iloc[-1]
-    rsi = 100 - (100 / (1 + rs))
-    return float(rsi) if not pd.isna(rsi) else None
-
 
 def calc_volume_ratio(df, period=20):
     """거래량 배수: 최근 거래량 / 최근 N기간 평균. 마지막 봉 기준."""
@@ -493,11 +480,12 @@ def check_entry(entry, df, market, code, name):
     if not sig:
         return None
     icon, label = sig.split(" ", 1)
+    score, summary = indicator_context(sig, df)
     return "\n".join(filter(None, [
-        f"{icon} {symbol(entry)} · {label}",
+        f"{icon} {symbol(entry)} · {label}", score,
         f"종가  {money(entry, info['close'])}", detail,
         "💡 " + explain_signal(sig), build_extras_text(df),
-        "📌 " + indicator_summary(sig, df, calc_rsi(df)),
+        "📌 " + summary,
         caption(entry, unit_label, frame_date(df))
     ]))
 

@@ -10,7 +10,7 @@ except ModuleNotFoundError:
     sys.modules["requests"] = Mock()
 import alert_bot_daily as daily
 import alert_bot_intraday as intra
-from alert_rules import ma_event, trend, telegram_payload, money, context_summary, ma_summary, MAEvent
+from alert_rules import ma_event, trend, telegram_payload, money, context_summary, ma_context, MAEvent, signal_scores, score_line
 
 UTC = timezone.utc
 NOW = datetime(2026,12,30,0,17,tzinfo=UTC)
@@ -175,6 +175,7 @@ class Daily(unittest.TestCase):
         messages,errors = daily.collect_messages([e],frame([100]*120+[99,101]))
         self.assertFalse(errors)
         lines = messages[0].splitlines()
+        self.assertEqual(lines.pop(1),"🟢 매수 60점  │  🔴 매도 0점")
         self.assertEqual(lines[:3],["🟢 비트코인 · 20일선 상향 돌파","종가  101원","20일선  100원"])
         self.assertIn("1.00% 위",lines[3])
         self.assertIn("거래량 1.00배",lines[4])
@@ -185,6 +186,7 @@ class Daily(unittest.TestCase):
         html = telegram_payload("demo",messages[0])["text"]
         self.assertTrue(html.startswith("<b>"+lines[0]+"</b>"))
         self.assertIn("<blockquote>",html)
+        self.assertIn("<b>🟢 매수 60점  │  🔴 매도 0점</b>",html)
         self.assertIn("종가  <b>101원</b>",html)
 
     def test_merged_lines_not_repeated(self):
@@ -196,6 +198,7 @@ class Daily(unittest.TestCase):
             self.assertEqual(msgs[0].count(part),1)
         self.assertEqual(msgs[0].count("5.00% 위"),3)
         self.assertEqual(msgs[0].count("📌"),1)
+        self.assertEqual(msgs[0].count("🟢 매수 "),1)
 
     def test_telegram_html_preserves_watchlist_text(self):
         e = dict(BASE,name="A&B <i>name</i>\\nline")
@@ -216,10 +219,11 @@ class Daily(unittest.TestCase):
         ]:
             msgs,_ = daily.collect_messages([dict(BASE,**opts)],prices)
             self.assertIn(signal,msgs[0].splitlines()[0])
+            self.assertIn("🟢 매수 ",msgs[0].splitlines()[1])
             self.assertIn("💡",msgs[0])
             self.assertIn("📌",msgs[0])
         msg = intra.format_message(dict(BASE,ma_unit="hour"),"macd",(12,26,9),
-                                   dict(signal="🟡 MACD 골든크로스",end=NOW.timestamp(),close=105,detail="MACD"))
+                                   dict(signal="🟡 MACD 골든크로스",end=NOW.timestamp(),close=105,detail="MACD"),prices)
         self.assertIn("시간봉 MACD 골든크로스",msg)
         self.assertIn("KST",msg)
 
@@ -262,15 +266,45 @@ class Daily(unittest.TestCase):
     def test_grouped_summary_has_no_conflicting_claims(self):
         up=MAEvent(20,"상향 돌파",98,100,0.69,False)
         down=MAEvent(60,"하향 이탈",103,100,1.55,True)
-        text = ma_summary([up,down],"정배열",None)
+        score, text = ma_context([up,down],"정배열",None)
+        self.assertIn("일부",score)
         self.assertIn("달라요",text)
         self.assertNotIn("거래량",text)
-        self.assertIn("닿아",ma_summary([MAEvent(20,"상향 돌파",100,100,None,False)],"역배열",None))
+        self.assertIn("닿아",ma_context([MAEvent(20,"상향 돌파",100,100,None,False)],"역배열",None)[1])
         for kind in ("near","touch","band","up","down"):
             for alignment in ("정배열","역배열","혼조",None):
                 part = context_summary([kind],alignment,0.69,52.1)
                 self.assertTrue(1 <= len(part.splitlines()) <= 2)
                 self.assertNotIn("매수하세요",part)
+
+    def test_score_weights_and_neutral_points(self):
+        self.assertEqual(signal_scores(["up"],"역배열",0.69,52.1),(40,30,False))
+        self.assertEqual(signal_scores(["down"],"정배열",0.69,47.9),(30,40,False))
+        self.assertEqual(signal_scores(["up"],"정배열",1.5,55),(100,0,False))
+        self.assertEqual(signal_scores(["down"],"역배열",1.5,45),(0,100,False))
+        self.assertEqual(signal_scores(["down"],"혼조",1,50),(0,50,False))
+        self.assertEqual(signal_scores(["up"]*3,"혼조",1.499,50),(50,0,False))
+        self.assertEqual(signal_scores(["up"],"혼조",0.999,50),(40,0,False))
+
+    def test_neutral_mixed_or_missing_inputs(self):
+        for kinds in (["near"],["band"],["touch"],["up","down"],["up","near"]):
+            self.assertEqual(signal_scores(kinds,"혼조",3.0,50),(0,0,False))
+        self.assertEqual(signal_scores(["up"],"이력 부족",None,None),(40,0,True))
+        self.assertEqual(signal_scores(["down"],None,float("nan"),float("nan")),(0,40,True))
+        self.assertEqual(signal_scores(["near"],"정배열",3.0,50),(30,0,False))
+        self.assertIn("일부",score_line(["up"],None,1.8,50))
+
+    def test_score_same_daily_and_intraday(self):
+        df=frame([100]*120+[95,105], [10]*121+[15])
+        want=daily.collect_messages([BASE],df)[0][0].splitlines()[1]
+        self.assertEqual(want,"🟢 매수 70점  │  🔴 매도 0점")
+        e=dict(BASE,ma_unit="5m")
+        rows=[[int(NOW.timestamp())-300*(len(df)-i),*r] for i,r in enumerate(df[["open","high","low","close","volume"]].values)]
+        state=intra.empty_state()
+        send=Mock(return_value=True)
+        intra.evaluate_ma_group([e],rows[:-1],state,NOW,send)
+        self.assertEqual(intra.evaluate_ma_group([e],rows,state,NOW,send),1)
+        self.assertEqual(send.call_args.args[0].splitlines()[1],want)
 
 if __name__ == "__main__":
     unittest.main()

@@ -171,6 +171,55 @@ def symbol(entry):
     return " ".join(str(name).split())[:24]
 
 
+def calc_rsi(df, period=14):
+    """RSI 계산. 마지막 값만 반환."""
+    if df.empty or len(df) < period + 1:
+        return None
+    delta = df["close"].diff()
+    gain = delta.clip(lower=0)
+    loss = -delta.clip(upper=0)
+    avg_gain = gain.rolling(period).mean()
+    avg_loss = loss.rolling(period).mean()
+    if avg_loss.iloc[-1] == 0:
+        return 100.0 if avg_gain.iloc[-1] > 0 else None
+    rs = avg_gain.iloc[-1] / avg_loss.iloc[-1]
+    rsi = 100 - (100 / (1 + rs))
+    return float(rsi) if isfinite(rsi) else None
+
+
+def signal_scores(kinds, alignment, ratio, rsi):
+    """Directional evidence in points. Neutral evidence is never redistributed."""
+    kinds = set(kinds)
+    buy = 30 if alignment == "정배열" else 0
+    sell = 30 if alignment == "역배열" else 0
+    valid_rsi = rsi is not None and isfinite(rsi) and 0 <= rsi <= 100
+    if valid_rsi:
+        if rsi >= 55:
+            buy += 10
+        elif rsi <= 45:
+            sell += 10
+
+    valid_volume = ratio is not None and isfinite(ratio) and ratio >= 0
+    # Only a directional event can earn a volume bonus, once per group.
+    directional = kinds == {"up"} or kinds == {"down"}
+    if directional:
+        points = 40
+        if valid_volume:
+            points += 20 if ratio >= 1.5 else 10 if ratio >= 1.0 else 0
+        if kinds == {"up"}:
+            buy += points
+        else:
+            sell += points
+    partial = (alignment not in ("정배열", "역배열", "혼조") or not valid_rsi
+               or (directional and not valid_volume))
+    return buy, sell, partial
+
+
+def score_line(kinds, alignment, ratio, rsi):
+    buy, sell, partial = signal_scores(kinds, alignment, ratio, rsi)
+    return f"🟢 매수 {buy}점  │  🔴 매도 {sell}점" + (" · 일부" if partial else "")
+
+
 def context_summary(kinds, alignment, ratio=None, rsi=None):
     """One or two lines from this closed bar, without forecasting the next one."""
     kinds = set(kinds)
@@ -218,7 +267,7 @@ def context_summary(kinds, alignment, ratio=None, rsi=None):
     return lead
 
 
-def indicator_summary(signal, frame, rsi=None):
+def indicator_context(signal, frame):
     if "BB" in signal:
         kind = "band"
     elif "골든" in signal or "상향" in signal:
@@ -226,18 +275,20 @@ def indicator_summary(signal, frame, rsi=None):
     elif "데드" in signal or "하향" in signal:
         kind = "down"
     else:
-        return ""
+        kind = "unknown"
     ratio = volume_ratio(frame["volume"], len(frame) - 1)
-    return context_summary([kind], trend(frame["close"]), ratio, rsi)
+    args = ([kind], trend(frame["close"]), ratio, calc_rsi(frame))
+    return score_line(*args), context_summary(*args)
 
 
-def ma_summary(batch, alignment, rsi):
+def ma_context(batch, alignment, rsi):
     kinds = {"상향 돌파":"up", "하향 이탈":"down", "근접":"near"}
     directions = ["touch" if e.close == e.average else kinds[e.signal] for e in batch]
     # Confirmation can use the prior bar's volume. Never mix different measurement times.
     samples = {(event.confirmed, event.volume) for event in batch}
     ratio = batch[0].volume if len(samples) == 1 else None
-    return context_summary(directions, alignment, ratio, rsi)
+    args = (directions, alignment, ratio, rsi)
+    return score_line(*args), context_summary(*args)
 
 
 def telegram_payload(chat, text):
@@ -248,7 +299,7 @@ def telegram_payload(chat, text):
     for i, line in enumerate(lines[1:], 1):
         if line.startswith("종가  "):
             lines[i] = f"종가  <b>{line[4:]}</b>"
-        elif line.startswith("📌 "):
+        elif line.startswith(("📌 ", "🟢 매수 ")):
             lines[i] = f"<b>{line}</b>"
         elif line.startswith("💡 "):
             lines[i] = f"<blockquote>{line[2:]}</blockquote>"
@@ -284,7 +335,8 @@ def ma_messages(events, unit_label, stamp, extras="", rsi=None):
                 title = f"📊 {symbol(entry)} · 이평선 신호 {len(batch)}개"
             if unit not in ("day", "week", "month"):
                 title = title.replace(" · ", f" · {unit_label} ", 1)
-            lines = [title, f"종가  {money(entry, first.close)}"]
+            score, summary = ma_context(batch, alignment if show else None, rsi)
+            lines = [title, score, f"종가  {money(entry, first.close)}"]
             for event in batch:
                 line = f"{event.label(unit)}  {money(entry, event.average)}"
                 if len(batch) > 1:
@@ -310,6 +362,6 @@ def ma_messages(events, unit_label, stamp, extras="", rsi=None):
                 lines.append("  ·  ".join(stats))
             if extras:
                 lines.append(extras)
-            lines.append("📌 " + ma_summary(batch, alignment if show else None, rsi))
+            lines.append("📌 " + summary)
             lines.append(caption(entry, unit_label, stamp))
             yield "\n".join(lines)
