@@ -7,7 +7,7 @@ The existing daily/news workflows remain untouched.
 from __future__ import annotations
 
 import argparse
-from alert_rules import minimum_bars, ma_event, trend, ma_messages
+from alert_rules import minimum_bars, ma_event, trend, ma_messages, explain_signal
 import base64
 from collections import defaultdict
 from datetime import datetime, timedelta, timezone
@@ -277,7 +277,7 @@ def format_message(e, strategy, params, row):
     label = {"ma": f"이평선 {params[0]}", "cross": f"{params[0]}×{params[-1]}",
              "macd": "MACD", "bb": "볼린저밴드"}[strategy]
     price = price_text(row["close"])
-    return (f"{row['signal']} {symbol}\n\n"
+    return (f"{row['signal']} {symbol}\n💡 {explain_signal(row['signal'])}\n\n"
             f"종목: {e.get('name') or e['code']} ({e['code']})\n"
             f"봉단위: {LABELS[e['ma_unit']]} {label}\n"
             f"마감시각: {t:%Y-%m-%d %H:%M} KST\n"

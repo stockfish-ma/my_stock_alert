@@ -138,5 +138,34 @@ class Daily(unittest.TestCase):
         self.assertIn("이평선 120",send.call_args.args[0])
         self.assertIn("이평선 60",send.call_args.args[0])
 
+    def test_explanations(self):
+        up = ma_event(BASE,frame([100]*119+[90,105]))
+        down = ma_event(BASE,frame([100]*119+[105,90]))
+        self.assertIn("종가가 120일선 아래에서 위로 올라섰어요.",up)
+        self.assertIn("위에서 아래로",down)
+        self.assertIn("선에 닿았어요",ma_event(dict(BASE,ma_period=2),frame([105,90,90])))
+        self.assertIn("평균선",ma_event(dict(BASE,ma_unit="5m"),frame([100]*119+[90,105])))
+        self.assertIn("시그널선 아래",daily.explain_signal("MACD 데드크로스"))
+        self.assertIn("단기 이평선",daily.explain_signal("골든크로스"))
+        self.assertIn("저가",daily.explain_signal("BB 하단 터치"))
+        self.assertIn("목표가 이상",daily.explain_signal("상향 도달"))
+
+    def test_kr_fallback_complete_and_fresh(self):
+        good = frame([100]*119+[90,110])
+        today = good.index[-1].date()
+        with patch.object(daily,"kis_fetch_period",side_effect=TimeoutError), \
+             patch.object(daily,"yf_fetch",return_value=good) as yf:
+            df = daily.domestic_daily("005930","mock",121,today=today)
+            self.assertIn("Yahoo",df.attrs["source"])
+            self.assertIn("상향 돌파",ma_event(BASE,df))
+            self.assertEqual(yf.call_args.args[0],"005930.KS")
+            self.assertTrue(daily.domestic_daily("005930",None,121,today=today+timedelta(days=1)).empty)
+
+    def test_kr_prefers_complete_kis(self):
+        df = frame([100]*121)
+        with patch.object(daily,"kis_fetch_period",return_value=df), patch.object(daily,"yf_fetch") as yf:
+            self.assertIs(daily.domestic_daily("000660","mock",121,today=df.index[-1].date()),df)
+            yf.assert_not_called()
+
 if __name__ == "__main__":
     unittest.main()

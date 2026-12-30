@@ -20,7 +20,7 @@ import time
 import requests
 import pandas as pd
 from datetime import datetime, timedelta, timezone
-from alert_rules import minimum_bars, ma_event, trend, ma_messages
+from alert_rules import minimum_bars, ma_event, trend, ma_messages, explain_signal
 from pathlib import Path
 
 # ==================== 설정 ====================
@@ -430,6 +430,33 @@ def format_price(market, price):
     return str(price)
 
 
+def domestic_daily(code, token, min_bars, today=None):
+    """Prefer KIS. On failure use a complete Yahoo series, never splice prices."""
+    today = today or datetime.now(timezone(timedelta(hours=9))).date()
+    best = pd.DataFrame()
+    if token:
+        try:
+            best = kis_fetch_period(token, code, period="D", min_bars=min_bars)
+        except Exception as exc:
+            log(f"{code} KIS 조회 실패 ({type(exc).__name__})")
+    if not best.empty and best.index[-1].date() != today:
+        best = pd.DataFrame()
+    if len(best) >= min_bars:
+        return best
+    for suffix in (".KS", ".KQ"):
+        frame = yf_fetch(code + suffix, period_unit=UNIT_DAY, min_bars=min_bars)
+        if frame.empty:
+            continue
+        frame = frame.dropna().sort_index()
+        frame = frame[~frame.index.duplicated(keep="last")]
+        if not frame.empty and frame.index[-1].date() == today and len(frame) > len(best):
+            best = frame
+            best.attrs["source"] = "Yahoo Finance (수정주가)"
+            log(f"{code} 일봉 대체 조회 성공 · {len(best)}개 봉")
+            break
+    return best
+
+
 def fetch_data(market, code, unit, token=None, min_bars=121):
     """마켓별 데이터 fetch."""
     if market == MARKET_KR:
@@ -458,7 +485,7 @@ def check_entry(entry, df, market, code, name):
         sig, info = check_price_target(df, target, direction)
         if not sig:
             return None
-        return (f"{sig} {badge}\n\n"
+        return (f"{sig} {badge}\n💡 {explain_signal(sig)}\n\n"
                 f"종목: {name} ({code})\n"
                 f"현재가: {format_price(market, info['close'])}\n"
                 f"목표가: {format_price(market, info['target'])}"
@@ -472,7 +499,7 @@ def check_entry(entry, df, market, code, name):
         sig, info = check_macd_cross(df, f, s, sg)
         if not sig:
             return None
-        return (f"{sig} {badge}\n\n"
+        return (f"{sig} {badge}\n💡 {explain_signal(sig)}\n\n"
                 f"종목: {name} ({code})\n"
                 f"봉단위: {unit_label}\n"
                 f"MACD({f},{s},{sg})\n"
@@ -489,7 +516,7 @@ def check_entry(entry, df, market, code, name):
         sig, info = check_bollinger(df, p, std)
         if not sig:
             return None
-        return (f"{sig} {badge}\n\n"
+        return (f"{sig} {badge}\n💡 {explain_signal(sig)}\n\n"
                 f"종목: {name} ({code})\n"
                 f"봉단위: {unit_label}\n"
                 f"BB({p}, {std})\n"
@@ -509,7 +536,7 @@ def check_entry(entry, df, market, code, name):
     sig, info = check_cross(df, short_p, long_p)
     if not sig:
         return None
-    return (f"{sig} {badge}\n\n"
+    return (f"{sig} {badge}\n💡 {explain_signal(sig)}\n\n"
             f"종목: {name} ({code})\n"
             f"봉단위: {unit_label}\n"
             f"{short_p}×{long_p} 크로스\n"
@@ -561,13 +588,20 @@ def main():
 
     token = None
     if target_market == MARKET_KR:
+        import exchange_calendars as xc
+        calendar = xc.get_calendar("XKRX")
+        now = datetime.now(timezone(timedelta(hours=9)))
+        session = pd.Timestamp(now.date())
+        if not calendar.is_session(session) or now < calendar.session_close(session):
+            log("국내 휴장일 또는 정규장 마감 전 · 검사 생략")
+            return 0
         try:
             token = get_kis_token()
             if not token:
                 raise RuntimeError("KIS secrets missing")
         except Exception as exc:
             log(f"KIS 토큰 발급 실패 ({type(exc).__name__})")
-            return 1
+            log("국내 일봉은 대체 시세를 확인합니다.")
 
     groups = {}
     for e in entries:
@@ -578,13 +612,18 @@ def main():
         try:
             if target_market == MARKET_KR:
                 time.sleep(0.6)
-            frame = fetch_data(target_market, code, unit, token, required_bars(rules))
+            if target_market == MARKET_KR and unit == UNIT_DAY:
+                frame = domestic_daily(code, token, required_bars(rules))
+            else:
+                frame = fetch_data(target_market, code, unit, token, required_bars(rules))
             if frame.empty:
                 raise ValueError("empty history")
             log(f"{code} {unit} · {len(frame)}개 봉 · 마지막 {frame.index[-1]:%Y-%m-%d}")
             messages, insufficient = collect_messages(rules, frame)
             failures += insufficient
             for message in messages:
+                if frame.attrs.get("source"):
+                    message += f"\n시세 출처 · {frame.attrs['source']}"
                 if send_telegram(message):
                     sent += 1
                 else:

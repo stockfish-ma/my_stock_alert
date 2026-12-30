@@ -42,6 +42,25 @@ def volume_ratio(volume, i):
     return v / baseline
 
 
+def explain_signal(signal):
+    """Short, factual explanations shared by the daily and intraday formatters."""
+    if "MACD" in signal:
+        return "MACD가 시그널선 위로 올라섰어요." if "골든" in signal else "MACD가 시그널선 아래로 내려갔어요."
+    if "골든" in signal:
+        return "단기 이평선이 장기 이평선 위로 올라섰어요."
+    if "데드" in signal:
+        return "단기 이평선이 장기 이평선 아래로 내려갔어요."
+    if "상단" in signal:
+        return "고가가 볼린저밴드 상단에 닿거나 그 위로 올랐어요."
+    if "하단" in signal:
+        return "저가가 볼린저밴드 하단에 닿거나 그 아래로 내렸어요."
+    if "상향 도달" in signal:
+        return "종가가 목표가 아래에서 목표가 이상으로 올랐어요."
+    if "하향 도달" in signal:
+        return "종가가 목표가 위에서 목표가 이하로 내렸어요."
+    return ""
+
+
 def ma_event(e, frame):
     """Emit only the latest closed bar's event. Confirmation uses the breakout's volume."""
     p = int(e.get("ma_period", 20))
@@ -61,10 +80,21 @@ def ma_event(e, frame):
             side = 1
         elif prev > 0 >= now:
             side = -1
+    label = {"day": f"{p}일선", "week": f"{p}주선", "month": f"{p}개월선"}.get(
+        e.get("ma_unit"), f"{p}개 봉의 평균선")
     if side and (not confirm or delta.iloc[-1] * side >= 0):
         signal = "🟢 상향 돌파" if side > 0 else "🔴 하향 이탈"
         if confirm:
             signal += " · 다음 봉 확인"
+            explanation = f"돌파 후 다음 봉도 {label} 이상으로 마감했어요." if side > 0 else (
+                f"이탈 후 다음 봉도 {label} 이하로 마감했어요.")
+        else:
+            if delta.iloc[-1] == 0:
+                start = "아래" if side > 0 else "위"
+                explanation = f"직전 종가는 {label} {start}였고, 이번 종가는 선에 닿았어요."
+            else:
+                move = "아래에서 위로 올라섰어요." if side > 0 else "위에서 아래로 내려갔어요."
+                explanation = f"종가가 {label} {move}"
     else:
         near = float(e.get("near_pct", 0))
         if not 0 < near <= 10 or min(ma.iloc[-2], ma.iloc[-1]) <= 0:
@@ -75,6 +105,8 @@ def ma_event(e, frame):
             return None
         i = latest
         signal = f"🔔 근접 ({after:+.2%})"
+        direction = "아래" if after < 0 else "위"
+        explanation = f"종가가 {label} {direction}에서 {near:g}% 이내로 가까워졌어요."
     ratio = volume_ratio(frame["volume"], i)
     if e.get("volume_only") and (ratio is None or ratio < 1.5):
         return None
@@ -82,7 +114,7 @@ def ma_event(e, frame):
     volume = f"{tag} {ratio:.2f}배" if ratio is not None else "거래량 비교 불가"
     if ratio is not None and ratio >= 1.5:
         volume = "🔥 " + volume
-    return f"{signal} · 이평선 {p} ({number(ma.iloc[-1])}) · {volume}"
+    return f"{signal} · 이평선 {p} ({number(ma.iloc[-1])}) · {volume}\n💡 {explanation}"
 
 
 def ma_messages(events, title, footer=""):
@@ -94,7 +126,9 @@ def ma_messages(events, title, footer=""):
         if line not in lines:
             lines.append(line)
     for (_, show), (lines, alignment) in groups.items():
-        tail = (f"\n배열(20·60·120) {alignment}" if show else "") + footer
+        order = {"정배열": "20선 > 60선 > 120선", "역배열": "20선 < 60선 < 120선",
+                 "혼조": "세 이평선의 순서가 섞여 있어요", "이력 부족": "120개 봉 미만"}
+        tail = (f"\n{alignment} · {order[alignment]}" if show else "") + footer
         parts = []
         for line in lines:
             if parts and len(title + "\n".join(parts + [line]) + tail) > 3700:

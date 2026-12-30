@@ -2,7 +2,7 @@ name: 한국주식 일봉 검사
 
 on:
   schedule:
-    # 평일 KST 16:05 (UTC 07:05) - 한국 장 마감 후
+    # 평일 KST 16:13 (UTC 07:13) - 한국 장 마감 후
     - cron: '13 7 * * 1-5'
   workflow_dispatch:  # 수동 실행 버튼
 
@@ -19,7 +19,7 @@ jobs:
 
       - name: 패키지 설치
         run: |
-          pip install requests pandas
+          python -m pip install requests 'pandas>=2.2,<3' yfinance 'exchange-calendars>=4.5,<5'
 
       - name: 한국주식 일봉 검사
         env:
