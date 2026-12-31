@@ -458,8 +458,13 @@ function editTrend(idx){
     <details class="advanced"><summary>알림 예시</summary>
     <p class="help" style="white-space:pre-line">🔴 ${escapeHtml(displayName(e))} | 하락 경고
 📊 추세 32점  ▼18 (전일 대비)
+흐름  58 → 55 → 53 → 51 → 50 → 32
 단기 🟠하락  중기 🔴하락  장기 🟢상승
-💡 일봉 종가가 120일선 아래로 내려갔습니다.</p></details>`;
+
+📌 120일선 하향 이탈
+일봉  혼조 · 거래량 1.32배 · 중립 · RSI(14) 38.1
+
+💡 장기 상승세는 유지되지만 최근 하락으로 추세가 약해졌어요.</p></details>`;
   byId("last-trend").textContent=details?details.groups.map((v,i)=>["단기 ","중기 ","장기 "][i]+(v===null?"대기":grade(v))).join(" · "):"점수는 마감된 봉이 모이면 표시돼요.";
   weightPanel();
   byId("trend-editor").showModal();

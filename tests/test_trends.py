@@ -276,3 +276,31 @@ class Regression(unittest.TestCase):
         s["trend"]["crypto:KRW-BTC"].pop("model")
         self.assertEqual(feed.scan([ENTRY],api,s,NOW,worker),(0,0))
         self.assertEqual(slow.call_count,4)
+
+
+class MessageContext(unittest.TestCase):
+    def test_history_skips_missing_and_reset(self):
+        history=[[T+i*86400,s] for i,s in enumerate([30,18,45,11,17])]
+        self.assertEqual(engine.score_flow({"history":history},T+5*86400,34,False),
+                         "흐름  30 → 18 → 45 → 11 → 17 → 34")
+        del history[2]
+        self.assertNotIn("45",engine.score_flow({"history":history},T+5*86400,34,False))
+        self.assertIn("대기",engine.score_flow({"history":history},T+5*86400,34,True))
+        self.assertEqual(engine.score_flow({"history":[[T,12]]},T+900,17,False),
+                         "장중 흐름  12 → 17")
+
+    def test_interpretation_context_preserves_signal(self):
+        send=Mock(return_value=True)
+        day=engine.daily_measure(rows(-1))
+        initial=dict(day,t=T,below=[20,60,120])
+        a,_=engine.advance(ENTRY,{"day":initial,"5m":bar(40),"week":bar(15)}, {},T,send)
+        next_day=dict(day,t=T+86400,below=[60,120],above=[20],change=4.)
+        _,n=engine.advance(ENTRY,{"day":next_day,"5m":bar(80,T+86400),
+                                  "week":bar(15)},a,T+86400,send)
+        self.assertEqual(n,1)
+        text=send.call_args.args[0]
+        for token in ["20일선 상향 돌파","흐름","→","역배열","거래량 1.00배","종가",
+                      "침체","RSI(14)","💡 단기 반등","중장기 하락세"]:
+            self.assertIn(token,text)
+        self.assertTrue(send.call_args.kwargs["silent"])
+        self.assertIn("<blockquote>단기 반등",bot.telegram_payload("x",text)["text"])

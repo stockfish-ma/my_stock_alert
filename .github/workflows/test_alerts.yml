@@ -37,3 +37,62 @@ jobs:
         run: |
           python -m pip install requests pandas cryptography 'exchange-calendars>=4.5,<5'
           python -m unittest discover -s tests -v
+      - name: Recalculate the requested historical BTC alert with all seven closed timeframes
+        if: github.event_name == 'push' && github.event.before == 'ac0eca09a59bd36014264e9096ceff9a52b1e6de' && github.run_attempt == 1
+        run: |
+          python - <<'PY'
+          from datetime import datetime,timezone,timedelta
+          from pathlib import Path
+          import json,time
+          import alert_bot_intraday as intraday
+          import alert_bot_daily as daily
+          from trend_engine import advance, measure, config, DAILY_MODEL
+          from trend_feed import slow, closed_periods
+          code="KRW-BTC"
+          entry,=[e for e in intraday.load_watchlist() if e.get("code")==code and e.get("strategy")=="trend" and e.get("enabled",True)]
+          assert config(entry)[1]["breakout"]=="silent"
+          api=intraday.MarketData(intraday.empty_state())
+          real=api.request
+          def replay_request(method,url,params):
+              assert method=="GET" and url.startswith("https://api.upbit.com/v1/candles/minutes/")
+              return real(method,url,params={"to":close.strftime("%Y-%m-%dT%H:%M:%SZ"),**params})
+          api.request=replay_request
+          state={}
+          frames={}
+          messages=[]
+          def capture(text,silent=False):
+              messages.append((text,silent))
+              return True
+          for day in range(18,24):
+              close=datetime(2026,12,day,tzinfo=timezone.utc)
+              now=close+timedelta(minutes=2)
+              parts={}
+              for unit,(target,end) in closed_periods(now,"crypto",None).items():
+                  if unit=="day":
+                      df=daily.upbit_fetch(code,unit,130,now)
+                      assert df.index[-1].date()==target
+                      if day==23:
+                          assert df.close.iloc[-1]==64795000 and df.close.tail(20).mean()==63392150
+                      from trend_feed import closed_measure
+                      parts[unit]=closed_measure(df,unit,target,end)
+                  else:
+                      if (unit,target) not in frames:
+                          frames[unit,target]=slow(api,"crypto",code,unit,target,end,now)
+                      parts[unit]=frames[unit,target]
+                  time.sleep(.20)
+              for unit in ("5m","15m","30m","hour"):
+                  rows=api.crypto(code,unit,132,now)
+                  assert len(rows)>=125 and rows[-1][0]==int(close.timestamp()),(unit,len(rows))
+                  parts[unit]=measure(rows)
+                  time.sleep(.20)
+              assert parts["day"]["model"]==DAILY_MODEL and all(parts.values())
+              state,n=advance(entry,parts,state,int(now.timestamp()),capture)
+              print("Verified all 7 frames",day,state["score"],state["groups"])
+              if day<23:
+                  messages.clear()
+          (msg,silent),=messages
+          assert silent and "20일선 상향 돌파" in msg and "전일 대비" in msg
+          assert msg.count("→")==5 and "💡 단기 반등" in msg
+          assert "역배열" in msg and "52.1" in msg and "31%" in msg
+          print("Verified historical context and six observations offline without delivery")
+          PY

@@ -3,7 +3,7 @@ from bisect import bisect_right
 from math import isfinite, sqrt, tanh
 from statistics import fmean, pstdev
 
-from alert_rules import symbol
+from alert_rules import heat_line, money, symbol
 
 UNITS = ("5m", "15m", "30m", "hour", "day", "week", "month")
 PRESETS = {"crypto": [5, 5, 10, 20, 35, 20, 5],
@@ -101,6 +101,17 @@ def daily_measure(rows):
     base.update(periods=list(means),
                 below=[n for n,x in means.items() if c[-1]<x],
                 above=[n for n,x in means.items() if c[-1]>x])
+    # Context for the message only. It never enters the score or the trigger.
+    changes = [b-a for a,b in zip(c[-15:-1], c[-14:])]
+    total = sum(map(abs,changes))
+    average = fmean(r[5] for r in rows[-21:-1])
+    order = None
+    if 120 in means:
+        fast,middle,slow = (means[n] for n in (20,60,120))
+        order = ("정배열" if fast>middle>slow else "역배열" if fast<middle<slow else "혼조")
+    base.update(close=c[-1], means={str(n):x for n,x in means.items()},
+                alignment=order, volume_ratio=rows[-1][5]/average if average else None,
+                rsi=100*sum(max(0,x) for x in changes)/total if total else None)
     if v<=0:
         # Flat histories have no meaningful volatility unit.
         base["score"]=50.
@@ -198,6 +209,98 @@ def ma_text(periods):
     return "·".join(map(str,sorted(periods)))+"일선"
 
 
+def score_flow(old, ts, score, reset):
+    """At most one actual observation per 24h lookback. Never fill a missing day."""
+    if score is None or reset:
+        return "흐름  비교 이력 대기"
+    history = old.get("history", [])
+    points = []
+    for days in range(5, 0, -1):
+        end = ts - days*86400
+        sample = next((s for t,s in reversed(history) if end-86400 < t <= end), None)
+        if sample is not None:
+            points.append(sample)
+    if points:
+        return "흐름  " + " → ".join(map(str, points+[score]))
+    recent = [s for t,s in history if t < ts][-5:]
+    if not recent:
+        return "흐름  비교 이력 대기"
+    return "장중 흐름  " + " → ".join(map(str, recent+[score]))
+
+
+def interpretation(kind, groups, day, up, broken):
+    short, mid, long = groups
+    def rising(v):
+        return v is not None and v >= 60
+    def falling(v):
+        return v is not None and v <= 40
+    if kind == "crash":
+        if broken:
+            return "급락과 일봉 지지선 이탈이 겹쳤어요. 장중 변동에 그치지 않고 종가에도 약세가 나타났어요."
+        if falling(mid) and falling(long):
+            return "중장기 하락세 속에서 낙폭이 더 커졌어요."
+        if rising(long):
+            return "장기 추세는 아직 상승이지만 최근 가격이 급격히 밀렸어요."
+        return "가격이 급격히 밀렸어요. 이번 급락만으로 장기 방향을 판단하기는 어려워요."
+    if kind in ("breakout", "recovery"):
+        if (kind=="breakout" and up=={20} and day and
+                {60,120}.issubset(day.get("below",[])) and falling(mid) and falling(long)):
+            ratio=day.get("volume_ratio")
+            volume=(f" 거래량도 20일 평균보다 {1-ratio:.0%} 적어" if ratio is not None and ratio<.99 else "")
+            return ("단기 반등으로 20일선을 회복했지만 아직 60·120일선 아래예요."
+                    + (volume+" 중장기 하락세가 끝났다고 보기는 일러요." if volume
+                       else " 중장기 하락세는 이어지고 있어요."))
+        if falling(mid) and falling(long):
+            if rising(short):
+                return "단기 반등은 강하지만 중장기 하락세는 이어지고 있어요. 상승 전환은 아직 불분명해요."
+            return "반등 신호가 나왔지만 일봉과 장기 추세는 아직 하락 구간이에요."
+        if falling(long):
+            return "최근 흐름이 개선됐지만 장기 하락세를 벗어나지는 못했어요."
+        if rising(mid) and rising(long):
+            if falling(short):
+                return "중장기 상승세는 이어지지만 단기 흐름은 아직 약해요."
+            return "일봉과 장기 추세가 모두 상승 구간이라 이번 반등과 방향이 같아요."
+        if rising(long) and falling(mid):
+            return "장기 상승세 속에서 반등이 나왔지만 일봉 약세는 남아 있어요."
+        if day and day.get("alignment")=="역배열":
+            return "이평선은 아직 역배열이에요. 반등이 추세 전환으로 이어질지는 더 지켜봐야 해요."
+        if mid is None or long is None:
+            return "반등 신호가 나왔지만 중장기 방향을 함께 판단할 자료가 부족해요."
+        return "최근 흐름이 개선됐지만 중장기 지표가 모두 상승을 가리키지는 않아요."
+    if falling(mid) and falling(long):
+        return ("단기 반등에도 중장기 하락세는 이어지고 있어요." if rising(short)
+                else "일봉과 장기 추세가 모두 하락 구간이라 약세가 여러 주기에 걸쳐 나타나요.")
+    if rising(long):
+        return "장기 상승세는 유지되지만 최근 하락으로 추세가 약해졌어요."
+    if falling(long):
+        return "장기 하락세 속에서 최근 흐름도 약해졌어요."
+    if mid is None or long is None:
+        return "하락 신호가 나왔지만 중장기 방향을 함께 판단할 자료가 부족해요."
+    return "최근 추세가 약해졌지만 중장기 하락 전환은 아직 뚜렷하지 않아요."
+
+
+def alert_text(entry, tag, kind, reasons, trend, flow, groups, day, up, broken):
+    lines=[f"{tag} {symbol(entry)} | {TITLES[kind]}",trend,flow,describe(groups),
+           "", "📌 "+" · ".join(reasons)]
+    if day and "close" in day:
+        levels = sorted(up|broken)
+        if levels:
+            prices = ["종가  "+money(entry,day["close"])]
+            if len(levels)==1:
+                n=levels[0]
+                prices.append(f"{n}일선 "+money(entry,day["means"][str(n)]))
+            lines.append(" · ".join(prices))
+        context=[day["alignment"]] if day.get("alignment") else []
+        if day.get("volume_ratio") is not None:
+            context.append(f"거래량 {day['volume_ratio']:.2f}배")
+        if day.get("rsi") is not None:
+            context.append(heat_line(day["rsi"]).replace("🌡 ",""))
+        if context:
+            lines.append("일봉  "+" · ".join(context))
+    lines.extend(["","💡 "+interpretation(kind,groups,day,up,broken)])
+    return "\n".join(lines)
+
+
 def advance(entry, parts, old, ts, send):
     """One merged message per asset. Only commit after successful delivery."""
     weights,modes = config(entry)
@@ -288,8 +391,9 @@ def advance(entry, parts, old, ts, send):
     trend="📊 추세 계산 대기" if score is None else f"📊 추세 {score}점"
     if not reset and score is not None:
         trend+=f"  {'▲' if delta>0 else '▼' if delta<0 else '—'}{abs(delta)} ({suffix})"
-    text = (f"{tag} {symbol(entry)} | {TITLES[kind]}\n{trend}\n"
-            f"{describe(groups)}\n💡 {' · '.join(reasons)}")
+    flow = score_flow(old,ts,score,reset)
+    text = alert_text(entry,tag,kind,reasons,trend,flow,groups,day,
+                      up if "breakout" in kinds else set(),broken)
     if not send(text,silent=all(modes[k]=="silent" for k in kinds)):
         raise RuntimeError("telegram send failed")
     return current,1
