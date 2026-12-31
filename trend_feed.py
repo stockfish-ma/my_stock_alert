@@ -130,15 +130,13 @@ def scan(entries, api, state, now, worker):
                 if not weights[i] and u not in extra:
                     continue
                 target,end = targets[u]
-                if checked.get(u)==end and (u!="day" or
-                        (cache.get("model")==DAILY_MODEL and cache.get("context_version")==1)):
+                if checked.get(u)==end and (u!="day" or cache.get("model")==DAILY_MODEL):
                     continue
                 try:
                     item = slow(api,m,code,u,target,end,now)
                     parts[u],checked[u] = item,end
                     if u=="day":
                         cache["model"]=DAILY_MODEL
-                        cache["context_version"]=1
                 except Exception as exc:
                     worker.log(f"{key} {u} 확정봉 대기 ({type(exc).__name__})")
                     missing.append(u)
