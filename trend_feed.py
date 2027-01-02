@@ -1,10 +1,12 @@
 """Data adapters for trend profiles. Cache finished scores, never live prices."""
 from datetime import datetime, timedelta, timezone
+from functools import lru_cache
 import re
 import time
 from zoneinfo import ZoneInfo
 
 from trend_engine import DAILY_MODEL, UNITS, advance, config, daily_measure, measure, quick_change
+import close_report
 
 UTC = timezone.utc
 ZONES = {"kr": ZoneInfo("Asia/Seoul"), "us": ZoneInfo("America/New_York"), "crypto": UTC}
@@ -57,8 +59,8 @@ def closed_measure(frame, unit, target, end):
         result = daily_measure(series) or quick_change(series,"day")
     else:
         result = measure(series)
-    if result:
-        result["t"] = end
+    result = result or {}
+    result.update(t=end,close=series[-1][4],report=close_report.summarize(series,unit))
     return result
 
 
@@ -93,6 +95,52 @@ def korean_bars(api, state, code, session, now, worker):
     return store
 
 
+def latest_quote(api, market, code, session, now):
+    """Fetch a recent trade only for a pending alert, never for scoring."""
+    if market!="crypto" and not (session and session[0]<=now<session[1]):
+        return None
+    start=time.monotonic()
+    if market=="crypto":
+        response=api.http.get("https://api.upbit.com/v1/ticker",params={"markets":code},timeout=4)
+        response.raise_for_status()
+        row=response.json()[0]
+        if row["market"]!=code:
+            return None
+        price,stamp=row["trade_price"],int(row["trade_timestamp"])//1000
+    elif market=="kr":
+        token=api.get_token()
+        time.sleep(.56)
+        response=api.http.get(api.kis_base+"/uapi/domestic-stock/v1/quotations/inquire-ccnl",
+            headers={"authorization":"Bearer "+token,"appkey":api.kis_key,"appsecret":api.kis_secret,
+                     "tr_id":"FHKST01010300","custtype":"P"},
+            params={"FID_COND_MRKT_DIV_CODE":"J","FID_INPUT_ISCD":code},
+            allow_redirects=False,timeout=4)
+        response.raise_for_status()
+        data=response.json()
+        if str(data.get("rt_cd"))!="0":
+            return None
+        trade=max(data["output"],key=lambda r:r["stck_cntg_hour"])
+        hms=datetime.strptime(trade["stck_cntg_hour"],"%H%M%S").time()
+        day=session[0].astimezone(ZONES["kr"]).date()
+        stamp=int(datetime.combine(day,hms,ZONES["kr"]).timestamp())
+        price=trade["stck_prpr"]
+    else:
+        import yfinance as yf
+        ticker=yf.Ticker(code)
+        if ticker.history(period="1d",interval="1m",auto_adjust=False,prepost=False,timeout=4).empty:
+            return None
+        meta=ticker.get_history_metadata()
+        stamp=meta["regularMarketTime"]
+        stamp=int(stamp.timestamp() if hasattr(stamp,"timestamp") else stamp)
+        price=meta["regularMarketPrice"]
+    if session and not (session[0].timestamp()<=stamp<=session[1].timestamp()):
+        return None
+    received=now.timestamp()+(time.monotonic()-start)
+    if 0<=received-stamp<=120:
+        return float(price),stamp
+    return None
+
+
 def scan(entries, api, state, now, worker):
     """Share the intraday worker's cache, market helpers and Telegram client."""
     import exchange_calendars as xc
@@ -102,6 +150,7 @@ def scan(entries, api, state, now, worker):
     for k in set(data)-keys:
         del data[k]
     totals = errors = 0
+    batches = {}
     markets = {}
     seen = set()
     for e in entries:
@@ -125,16 +174,24 @@ def scan(entries, api, state, now, worker):
             cache = data.setdefault(key,dict(bars={}, checked={}, signal={}))
             parts,checked = cache["bars"],cache["checked"]
             old = cache["signal"]
+            # Upgrades start at the last checked bar. A cold start never
+            # replays old closes, even if the previous period was a weekend.
+            reported = cache.setdefault("reported",{})
+            # Fill weekly/monthly context once for checkpoints from before recaps.
+            prepared = cache.setdefault("recap_ready",{})
+            for u in close_report.HORIZONS:
+                reported.setdefault(u,checked.get(u,targets[u][1]))
             missing = []
             for i,u in enumerate(UNITS[4:],4):
-                if not weights[i] and u not in extra:
+                if not weights[i] and u not in extra and modes["close_"+u]=="off":
                     continue
                 target,end = targets[u]
-                if checked.get(u)==end and (u!="day" or cache.get("model")==DAILY_MODEL):
+                if prepared.get(u) and checked.get(u)==end and (u!="day" or cache.get("model")==DAILY_MODEL):
                     continue
                 try:
                     item = slow(api,m,code,u,target,end,now)
                     parts[u],checked[u] = item,end
+                    prepared[u] = True
                     if u=="day":
                         cache["model"]=DAILY_MODEL
                 except Exception as exc:
@@ -170,8 +227,25 @@ def scan(entries, api, state, now, worker):
             # Never interpret a failed request as a zero score or a change in weights.
             if missing:
                 errors += 1
+            @lru_cache(maxsize=1)
+            def quote():
+                try:
+                    return latest_quote(api,m,code,session,worker.now_utc())
+                except Exception as exc:
+                    worker.log(f"{key} 현재가 조회 실패 ({type(exc).__name__})")
+                    return None
+            # Pending recaps retry independently of signal deduplication.
+            fresh = {u:parts.get(u) for u in targets if checked.get(u)==targets[u][1]}
+            for (end,mode),units in close_report.due(reported,fresh,targets,modes,ts).items():
+                try:
+                    line=close_report.block(e,units,fresh,quote)
+                    batches.setdefault((m,end,mode),[]).append((line,reported,units))
+                except Exception as exc:
+                    worker.log(f"{key} 마감 요약 생성 실패 ({type(exc).__name__})")
+                    errors+=1
             monitored={u:parts[u] for u,w in zip(UNITS,weights) if parts.get(u) and
-                       (w or u in extra)}
+                       (w or u in extra) and ("score" in parts[u] or "change" in parts[u]
+                                              or "change3" in parts[u])}
             if not monitored:
                 worker.log(f"{key} 봉 이력 축적 중")
                 continue
@@ -183,7 +257,7 @@ def scan(entries, api, state, now, worker):
                     old["signature"][:2]==[e["profile"],weights]):
                 cache["missing"]=missing
                 continue
-            updated,sent = advance(e,monitored,old,ts,api.send)
+            updated,sent = advance(e,monitored,old,ts,api.send,quote)
             updated.update(asof=latest,cursors=cursors,model=cache.get("model"))
             cache.update(signal=updated,missing=missing)
             totals += sent
@@ -194,4 +268,5 @@ def scan(entries, api, state, now, worker):
             errors += 1
         finally:
             worker.save_state(state)
-    return totals,errors
+    sent,failed=close_report.dispatch(batches,api.send,lambda:worker.save_state(state),worker.log)
+    return totals+sent,errors+failed

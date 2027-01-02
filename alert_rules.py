@@ -438,7 +438,7 @@ def telegram_payload(chat, text):
     for i, line in enumerate(lines[1:], 1):
         if line.startswith("종가  "):
             lines[i] = f"종가  <b>{line[4:]}</b>"
-        elif line.startswith(("📌 ", "📊 추세 ")):
+        elif line.startswith(("📌 ", "📊 추세 ", "💰 ", "▪ ")):
             lines[i] = f"<b>{line}</b>"
         elif line.startswith("💡 "):
             lines[i] = f"<blockquote>{line[2:]}</blockquote>"

@@ -375,8 +375,8 @@ const byId=id=>document.getElementById(id);
 const presetWeights={crypto:[5,5,10,20,35,20,5],stock:[3,4,6,12,40,25,10],index:[1,1,3,5,30,35,25]};
 const investment={crypto:"가상자산",stock:"개별 주식",index:"장기 지수"};
 const units=["5분봉","15분봉","30분봉","1시간봉","일봉","주봉","월봉"];
-const modes={watch:"silent",warning:"sound",danger:"sound",urgent:"sound",crash:"sound",recovery:"silent",breakout:"silent"};
-const labels={watch:"주의",warning:"경고",danger:"위험",urgent:"긴급",crash:"급락 감지",recovery:"추세 회복",breakout:"일봉 상향 돌파"};
+const modes={watch:"silent",warning:"sound",danger:"sound",urgent:"sound",crash:"sound",recovery:"silent",breakout:"silent",close_day:"silent",close_week:"silent",close_month:"silent"};
+const labels={watch:"주의",warning:"경고",danger:"위험",urgent:"긴급",crash:"급락 감지",recovery:"추세 회복",breakout:"일봉 상향 돌파",close_day:"일봉 마감",close_week:"주봉 마감",close_month:"월봉 마감"};
 const tickers={"000660":"SK하이닉스","005930":"삼성전자","KRW-BTC":"비트코인",NVDA:"엔비디아",GOOGL:"알파벳",TSM:"TSMC",QQQ:"나스닥 100"};
 let latestScores={},currentTrend=null;
 const active=e=>e.enabled!==false;
@@ -449,22 +449,37 @@ function editTrend(idx){
     <button class="secondary" onclick="changeProfile(currentTrend.profile)">기본 비중 복원</button>
     <p class="help">합계는 100%로 유지돼요. 급락은 가중치와 별도로 감시해요.</p></details>
     <div class="section-title">텔레그램 알림</div>
-    ${Object.keys(modes).map(k=>`<label class="level">${labels[k]}<select id="mode-${k}">
+    ${Object.keys(modes).map(k=>`${k==="close_day"?'<div class="section-title">봉 마감 요약</div><p class="help">봉 마감 후 최근 5개 점수와 변동 이유, 이평선을 보내요. 같은 시장·마감 시각·소리 설정끼리 묶어요. 분봉과 시간봉 마감은 보내지 않아요.</p>':""}<label class="level">${labels[k]}<select id="mode-${k}">
     ${Object.entries({off:"끄기",silent:"🔕 무음",sound:"🔔 소리"}).map(([v,label])=>`<option value="${v}" ${chosen[k]===v?"selected":""}>${label}</option>`).join("")}
     </select></label>`).join("")}
     <details class="advanced"><summary>언제 알림이 오나요?</summary>
     <p class="help">일봉 종가가 20·60·120일선을 상향 돌파하면 점수와 무관하게 한 건으로 알려요. 추세 약화 폭과 새 이평선 이탈, 여러 주기의 동시 하락, 거래량을 함께 봐요. 120일선 신규 이탈은 최소 경고예요. 같은 방향의 반복 알림은 기본 1시간 제한하고, 더 심한 경고는 먼저 알려요.</p>
     <p class="help">일봉 점수는 직전 14일 평균 진폭을 반영해요. 급락은 5분봉 3개 누적 또는 직전 일봉 대비 하락으로 판단해요. 가상자산 3%·6%, 개별 주식 2.5%·5%, 장기 지수 1.5%·3%예요. 첫 검사에도 최근 급락은 알려요.</p></details>
-    <details class="advanced"><summary>알림 예시</summary>
-    <p class="help" style="white-space:pre-line">🔴 ${escapeHtml(displayName(e))} | 하락 경고
-📊 추세 32점  ▼18 (전일 대비)
+    <p class="help">마감 점수는 일봉 20·60·120일, 주봉 4·12·26주, 월봉 6·10·12개월 이평선과 각 주기의 변동폭을 사용해요. 종합 점수와 별도로 계산해요.</p>
+    <details class="advanced"><summary>알림 예시 (가상 수치)</summary>
+    <p class="help" style="white-space:pre-line">🔴 비트코인 | 하락 경고
+💰 현재가 63,800,000원 · 01/02 09:02 KST
+📊 추세 50 → 32점 (▼18)
+주요 변동 · 01/01 09:02 대비
+• 일봉 -11.2점 · 60일선 대비 종가 점수↓
+• 1시간봉 -4.6점 · 이평선 기울기 점수↓
 흐름  58 → 55 → 53 → 51 → 50 → 32
 단기 🟠하락  중기 🔴하락  장기 🟢상승
 
 📌 120일선 하향 이탈
+종가  63,790,000원 · 120일선 64,210,000원
 일봉  혼조 · 거래량 1.32배 · 중립 · RSI(14) 38.1
 
-💡 장기 상승세는 유지되지만 최근 하락으로 추세가 약해졌어요.</p></details>`;
+💡 장기 상승세는 유지되지만 최근 하락으로 추세가 약해졌어요.</p>
+    <p class="help" style="white-space:pre-line">📋 가상자산 마감 · 01/02 09:00 KST
+최근 5개 확정봉 · 과거 → 최신
+
+▪ 비트코인 · 종가 63,790,000원 (일봉 -3.10%)
+💰 현재가 63,800,000원 · 01/02 09:02 KST
+일봉  54 → 50 → 48 → 46 → 14
+-32점 · 60일선 대비 종가 점수↓
+20일선 65,400,000원 · 60일선 66,100,000원 · 120일선 64,210,000원
+💡 주·월봉 상승세 속에서 일봉은 약세예요.</p></details>`;
   byId("last-trend").textContent=details?details.groups.map((v,i)=>["단기 ","중기 ","장기 "][i]+(v===null?"대기":grade(v))).join(" · "):"점수는 마감된 봉이 모이면 표시돼요.";
   weightPanel();
   byId("trend-editor").showModal();

@@ -82,6 +82,10 @@ vm.runInContext(html.match(/<script>([\s\S]*?)<\/script>/)[1],ctx);
     assert.equal(vm.runInContext("currentTrend.weights.reduce((s,x)=>s+x,0)",ctx),100);
   }
   for(const k of ["watch","warning","danger","urgent","crash","recovery","breakout"])els["mode-"+k].value="silent";
+  for(const [u,v] of Object.entries({day:"silent",week:"sound",month:"off"})){
+    assert.equal(vm.runInContext("modes.close_"+u,ctx),"silent");
+    els["mode-close_"+u].value=v;
+  }
   conflict=true;
   await ctx.saveTrend();
   assert.equal(data[id].profile,"index");
@@ -90,6 +94,9 @@ vm.runInContext(html.match(/<script>([\s\S]*?)<\/script>/)[1],ctx);
   assert.equal(data[id].weights[1],20);
   assert.equal(data[id].alerts.danger,"silent");
   assert.equal(data[id].alerts.breakout,"silent");
+  assert.equal(data[id].alerts.close_day,"silent");
+  assert.equal(data[id].alerts.close_week,"sound");
+  assert.equal(data[id].alerts.close_month,"off");
   await ctx.toggleTrend(id);
   assert.equal(data[id].enabled,false);
   data=[{...data[id],enabled:true},{...original[1],code:"SPY",enabled:false,archived:true}];

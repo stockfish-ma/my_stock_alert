@@ -1,16 +1,20 @@
 """Closed-candle trend strength. No I/O, broker orders or Telegram polling."""
 from bisect import bisect_right
+from datetime import datetime, timedelta, timezone
 from math import isfinite, sqrt, tanh
 from statistics import fmean, pstdev
 
 from alert_rules import heat_line, money, symbol
 
 UNITS = ("5m", "15m", "30m", "hour", "day", "week", "month")
+LABELS = dict(zip(UNITS, ("5분봉", "15분봉", "30분봉", "1시간봉", "일봉", "주봉", "월봉")))
+KST = timezone(timedelta(hours=9))
 PRESETS = {"crypto": [5, 5, 10, 20, 35, 20, 5],
            "stock": [3, 4, 6, 12, 40, 25, 10],
            "index": [1, 1, 3, 5, 30, 35, 25]}
 MODES = dict(watch="silent", warning="sound", danger="sound",
-             urgent="sound", crash="sound", recovery="silent", breakout="silent")
+             urgent="sound", crash="sound", recovery="silent", breakout="silent",
+             close_day="silent", close_week="silent", close_month="silent")
 NAMES = ("강한 하락", "하락", "중립", "상승", "강한 상승")
 DOTS = ("🔴", "🟠", "🟡", "🟢", "🟢")
 LEVEL = ("watch", "warning", "danger", "urgent")
@@ -76,7 +80,8 @@ def measure(rows):
     ratio = r[-1][5]/avgvol if avgvol > 0 else 0
     volume = max(0,clamp(ratio-1))*clamp((price/c[-2]-1)/scale)
     strength = 50 + .5*(gap+order+slope+position+10*speed+5*volume)
-    return dict(t=int(r[-1][0]), score=round(max(0,min(100,strength)),2),
+    return dict(t=int(r[-1][0]), score=round(max(0,min(100,strength)),2), close=price,
+                factors=[round(x/2,4) for x in (gap,order,slope,position,10*speed,5*volume)],
                 below=[n for n,v in ma.items() if price < v],
                 periods=list(ma), spike=bool(volume <= -.5),
                 change=round(100*(price/c[-2]-1),3),
@@ -86,6 +91,39 @@ def measure(rows):
 DAILY_MODEL = "medium-atr-v1"
 
 
+def atr_trend(rows, periods, lags):
+    """ATR-scaled trend and its contributions for one closed period."""
+    fast,mid,slow=periods
+    if len(rows)<max(16,fast):
+        return None
+    c=[float(r[4]) for r in rows[-125:]]
+    means={n:fmean(c[-n:]) for n in periods if len(c)>=n}
+    # The latest candle must not dilute the denominator of its own move.
+    v=fmean(max(r[2],prev[4])-min(r[3],prev[4])
+            for prev,r in zip(rows[-16:-2],rows[-15:-1]))
+    if v<=0:
+        return 50.,[0.]*4,means
+    def slope(n,lag):
+        return tanh((means[n]-fmean(c[-n-lag:-lag]))/v) if len(c)>=n+lag else 0.
+    fast_slope=15*slope(fast,lags[0])
+    raw=fast_slope
+    alignment=gap=mid_slope=0.
+    if mid in means:
+        a,b=means[fast],means[mid]
+        alignment=15*tanh((a-b)/(2*v))
+        gap=20*tanh((c[-1]-b)/(2*v))
+        raw+=alignment+gap
+        mid_slope=25*slope(mid,lags[1])
+        raw+=mid_slope
+        if slow in means:
+            z=means[slow]
+            long_order=10*tanh((a-z)/(2*v))+15*tanh((b-z)/(2*v))
+            raw+=long_order
+            alignment+=long_order
+    factors=[round(x/2,4) for x in (fast_slope,alignment,gap,mid_slope)]
+    return round(50+raw/2,2),factors,means
+
+
 def daily_measure(rows):
     """Map the signed medium horizon score to 0..100 for the daily slot only."""
     base = measure(rows)
@@ -93,11 +131,7 @@ def daily_measure(rows):
         return None
     base["model"] = DAILY_MODEL
     c = [float(r[4]) for r in rows[-125:]]
-    # The latest candle must not dilute the denominator of its own move.
-    tr = [max(r[2],prev[4])-min(r[3],prev[4])
-          for prev,r in zip(rows[-16:-2],rows[-15:-1])]
-    v = fmean(tr)
-    means = {n:fmean(c[-n:]) for n in (20,60,120) if len(c)>=n}
+    base["score"],base["factors"],means=atr_trend(rows,(20,60,120),(5,10))
     base.update(periods=list(means),
                 below=[n for n,x in means.items() if c[-1]<x],
                 above=[n for n,x in means.items() if c[-1]>x])
@@ -112,21 +146,6 @@ def daily_measure(rows):
     base.update(close=c[-1], means={str(n):x for n,x in means.items()},
                 alignment=order, volume_ratio=rows[-1][5]/average if average else None,
                 rsi=100*sum(max(0,x) for x in changes)/total if total else None)
-    if v<=0:
-        # Flat histories have no meaningful volatility unit.
-        base["score"]=50.
-        return base
-    a=means[20]
-    raw=15*tanh((a-fmean(c[-25:-5]))/v) if len(c)>=25 else 0.
-    if 60 in means:
-        b=means[60]
-        raw+=15*tanh((a-b)/(2*v))+20*tanh((c[-1]-b)/(2*v))
-        if len(c)>=70:
-            raw+=25*tanh((b-fmean(c[-70:-10]))/v)
-        if 120 in means:
-            z=means[120]
-            raw+=10*tanh((a-z)/(2*v))+15*tanh((b-z)/(2*v))
-    base["score"]=round(50+raw/2,2)
     return base
 
 
@@ -136,7 +155,8 @@ def quick_change(rows,unit):
     if len(rows)<=n or min(rows[-1][4],rows[-1-n][4])<=0:
         return None
     field="change3" if unit=="5m" else "change"
-    return {"t":int(rows[-1][0]),field:round(100*(rows[-1][4]/rows[-1-n][4]-1),3)}
+    return {"t":int(rows[-1][0]), "close":float(rows[-1][4]),
+            field:round(100*(rows[-1][4]/rows[-1-n][4]-1),3)}
 
 
 def band(x):
@@ -279,17 +299,113 @@ def interpretation(kind, groups, day, up, broken):
     return "최근 추세가 약해졌지만 중장기 하락 전환은 아직 뚜렷하지 않아요."
 
 
-def alert_text(entry, tag, kind, reasons, trend, flow, groups, day, up, broken):
-    lines=[f"{tag} {symbol(entry)} | {TITLES[kind]}",trend,flow,describe(groups),
+def clock(stamp):
+    return datetime.fromtimestamp(stamp, KST).strftime("%m/%d %H:%M")
+
+
+def current_price(entry, quote, earliest):
+    if quote:
+        try:
+            result = quote()
+            if result:
+                price,stamp = result
+                if isfinite(price) and price>0 and stamp>=earliest:
+                    return f"💰 현재가 {money(entry,price)} · {clock(stamp)} KST"
+        except Exception:
+            # A timeout or malformed optional quote must never suppress an alert.
+            pass
+    return None
+
+
+def price_line(entry, parts, quote):
+    """The optional quote is display-only. A fallback always names its candle."""
+    candles = [(p["t"],u,p["close"]) for u,p in parts.items()
+               if p and p.get("close") and isfinite(p["close"]) and p["close"]>0]
+    latest = max(candles, key=lambda x:(x[0],x[1]=="day"), default=None)
+    live = current_price(entry,quote,latest[0] if latest else 0)
+    if live:
+        return live
+    if latest:
+        stamp,unit,price = latest
+        return f"💰 {LABELS[unit]} 종가 {money(entry,price)} · {clock(stamp)} KST"
+    return "💰 현재가 확인 불가"
+
+
+def breakdown(parts):
+    # Only store the inputs needed to explain the score. No OHLC or live quotes.
+    return {u:[p["score"],p["periods"],p.get("factors")] for u,p in parts.items()}
+
+
+def main_factor(unit, before, after):
+    """Describe the largest component change in the direction of this unit's move."""
+    a,b = before[2],after[2]
+    if not a or not b:
+        return f"{before[0]:.1f} → {after[0]:.1f}점"
+    if before[1]!=after[1]:
+        added = set(after[1])-set(before[1])
+        if added:
+            return "·".join(map(str,sorted(added)))+("일선" if unit=="day" else "선")+" 추가"
+        return "이평선 구성 변경"
+    labels = (("20일선 기울기","이평선 배열","60일선 대비 종가","60일선 기울기")
+              if unit=="day" else ("이평선 대비 종가","이평선 배열","이평선 기울기",
+                                    "고점 대비 위치","최근 3개 봉 등락","거래량 효과"))
+    if len(a)!=len(b) or len(b)!=len(labels):
+        return f"{before[0]:.1f} → {after[0]:.1f}점"
+    sign = 1 if after[0]>before[0] else -1
+    diff,index = max(((y-x)*sign,i) for i,(x,y) in enumerate(zip(a,b)))
+    if diff<=0:
+        return f"{before[0]:.1f} → {after[0]:.1f}점"
+    return labels[index]+(" 점수↑" if sign>0 else " 점수↓")
+
+
+def explain_delta(before, after, weights, delta):
+    """Attribute the unrounded composite move using the exact comparison snapshot."""
+    if not before:
+        return ["기준 시점의 세부 이력이 없어요."] if delta else []
+    w = dict(zip(UNITS,weights))
+    total = sum(w[u] for u in after)
+    base = sum(w[u]*v[0] for u,v in before.items())/sum(w[u] for u in before)
+    changes = []
+    for u in UNITS:
+        if u in before and u in after:
+            points = (after[u][0]-before[u][0])*w[u]/total
+            if abs(points)<.05:
+                continue
+            why = main_factor(u,before[u],after[u])
+        elif u in after or u in before:
+            # Relative to the old mean, so changing denominators do not create
+            # fictitious moves for unchanged units when coverage changes.
+            added = u in after
+            points = ((after if added else before)[u][0]-base)*w[u]/total*(1 if added else -1)
+            why = "새로 반영" if added else "집계 제외"
+        else:
+            continue
+        if abs(points)>=.05:
+            changes.append((points,f"{LABELS[u]} {points:+.1f}점 · {why}"))
+    if not changes:
+        return ["소폭 변동이 반올림에 반영됐어요."] if delta else []
+    changes.sort(key=lambda pair: -abs(pair[0]))
+    # Include the leading driver in the direction of the total even for mixed moves.
+    if delta and changes[0][0]*delta<0:
+        match=next((pair for pair in changes if pair[0]*delta>0),None)
+        if match:
+            changes.remove(match)
+            changes.insert(0,match)
+    return ["• "+line for points,line in changes[:2] if abs(points)>=.1*abs(changes[0][0])]
+
+
+def alert_text(entry, tag, kind, reasons, trend, flow, groups, day, up, broken, price, drivers):
+    lines=[f"{tag} {symbol(entry)} | {TITLES[kind]}",price,trend,*drivers,flow,describe(groups),
            "", "📌 "+" · ".join(reasons)]
     if day and "close" in day:
         levels = sorted(up|broken)
-        if levels:
-            prices = ["종가  "+money(entry,day["close"])]
-            if len(levels)==1:
+        if levels or (kind=="crash" and any(x.startswith("일봉 ") for x in reasons)):
+            prices = [] if price.startswith("💰 일봉 종가") else ["종가  "+money(entry,day["close"])]
+            if len(levels)==1 and str(levels[0]) in day.get("means",{}):
                 n=levels[0]
                 prices.append(f"{n}일선 "+money(entry,day["means"][str(n)]))
-            lines.append(" · ".join(prices))
+            if prices:
+                lines.append(" · ".join(prices))
         context=[day["alignment"]] if day.get("alignment") else []
         if day.get("volume_ratio") is not None:
             context.append(f"거래량 {day['volume_ratio']:.2f}배")
@@ -301,7 +417,7 @@ def alert_text(entry, tag, kind, reasons, trend, flow, groups, day, up, broken):
     return "\n".join(lines)
 
 
-def advance(entry, parts, old, ts, send):
+def advance(entry, parts, old, ts, send, quote=None):
     """One merged message per asset. Only commit after successful delivery."""
     weights,modes = config(entry)
     used = {u:parts[u] for u,w in zip(UNITS,weights)
@@ -316,15 +432,21 @@ def advance(entry, parts, old, ts, send):
               previous["day"].get("model")!=used["day"].get("model")))
     crashes,shocks = crash_events(parts,old,entry["profile"],ts)
     history = [] if reset else [x for x in old["history"] if ts-x[0]<=5*86400]
-    prior = next((s for t,s in reversed(history) if t<=ts-86400),None)
-    ref = prior if prior is not None else history[0][1] if history else score
+    prior = next((x for x in reversed(history) if x[0]<=ts-86400),None)
+    ref_ts,ref = prior or (history[0] if history else (ts,score))
     delta = score-ref if score is not None else 0
+    # Keep only the reference and newer samples. The 5-day flow stays compact.
+    samples = [] if reset else [x for x in old.get("breakdowns",[]) if x[0]>=ref_ts]
+    before = samples[0][1] if samples and samples[0][0]==ref_ts else None
+    if not reset and before is None and old.get("ts")==ref_ts and previous:
+        before = breakdown(previous)
     if score is not None and (not history or ts-history[-1][0]>=900):
         history.append([ts,score])
+        samples.append([ts,breakdown(used)])
     floor = score if reset or score is None else min(old["floor"],score)
     last = old.get("last",{})
     current = dict(ts=ts,score=score,delta=delta,groups=groups,parts=used,
-                   history=history,signature=signature,crashes=crashes,last=last,floor=floor)
+                   history=history,breakdowns=samples,signature=signature,crashes=crashes,last=last,floor=floor)
     changed = [u for u in used if u in previous and used[u]["t"]>previous[u]["t"]]
     # A custom zero daily weight only removes its contribution to the score.
     day = parts.get("day")
@@ -387,13 +509,17 @@ def advance(entry, parts, old, ts, send):
     kind=kinds[0]
     tag = "🟢" if kind in ("breakout","recovery") else (
         "🚨" if kind=="crash" or rank>=4 else "🔴" if rank>=2 else "🟡")
-    suffix="전일 대비" if prior is not None else "첫 검사 대비"
+    drivers=[]
     trend="📊 추세 계산 대기" if score is None else f"📊 추세 {score}점"
     if not reset and score is not None:
-        trend+=f"  {'▲' if delta>0 else '▼' if delta<0 else '—'}{abs(delta)} ({suffix})"
+        change = ("▲" if delta>0 else "▼")+str(abs(delta)) if delta else "보합"
+        trend=f"📊 추세 {ref} → {score}점 ({change})"
+        drivers=explain_delta(before,breakdown(used),weights,delta)
+        prefix="주요 변동 · " if drivers and drivers[0].startswith("•") else ""
+        drivers.insert(0,f"{prefix}{clock(ref_ts)} 대비")
     flow = score_flow(old,ts,score,reset)
     text = alert_text(entry,tag,kind,reasons,trend,flow,groups,day,
-                      up if "breakout" in kinds else set(),broken)
+                      up if "breakout" in kinds else set(),broken,price_line(entry,parts,quote),drivers)
     if not send(text,silent=all(modes[k]=="silent" for k in kinds)):
         raise RuntimeError("telegram send failed")
     return current,1

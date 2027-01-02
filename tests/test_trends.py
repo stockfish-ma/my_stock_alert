@@ -304,3 +304,95 @@ class MessageContext(unittest.TestCase):
             self.assertIn(token,text)
         self.assertTrue(send.call_args.kwargs["silent"])
         self.assertIn("<blockquote>단기 반등",bot.telegram_payload("x",text)["text"])
+
+
+class QuoteAndAttribution(unittest.TestCase):
+    def test_quote_only_on_event_and_independent_of_score(self):
+        send=Mock(return_value=True)
+        quote=Mock(return_value=(63701000,T+903))
+        data=rows()
+        initial=engine.daily_measure(data)
+        a,_=engine.advance(ENTRY,{"day":initial},{},T,send,quote)
+        quote.assert_not_called()
+        data[-1][0]=T+900
+        data[-1][4]=180
+        data[-1][3]=180
+        b={"day":engine.daily_measure(data)}
+        s,n=engine.advance(ENTRY,b,a,T+903,send,quote)
+        self.assertEqual(n,1)
+        quote.assert_called_once()
+        text=send.call_args.args[0]
+        self.assertIn("현재가 63,701,000원 · 12/29 19:17 KST",text)
+        self.assertIn("종가  180원",text)
+        self.assertIn("<b>💰 현재가",bot.telegram_payload("x",text)["text"])
+        self.assertNotIn("63701000",json.dumps(s))
+        self.assertEqual(engine.advance(ENTRY,b,a,T+903,send,Mock(side_effect=TimeoutError()))[0],s)
+        self.assertIn("일봉 종가 180원",send.call_args.args[0])
+        self.assertNotIn("현재가 180원",send.call_args.args[0])
+
+    def test_quote_source_validation(self):
+        api=Mock()
+        result=api.http.get.return_value
+        trade=dict(market="KRW-BTC",trade_price=70123,trade_timestamp=(T-1)*1000)
+        result.json.return_value=[trade]
+        self.assertEqual(feed.latest_quote(api,"crypto","KRW-BTC",None,NOW),(70123,T-1))
+        for stamp in (T-121,T+120):
+            trade["trade_timestamp"]=stamp*1000
+            self.assertIsNone(feed.latest_quote(api,"crypto","KRW-BTC",None,NOW))
+        self.assertIsNone(feed.latest_quote(api,"us","QQQ",None,NOW))
+        self.assertIsNone(feed.latest_quote(api,"kr","005930",None,NOW))
+        bar_data={"day":dict(bar(t=T-86400),close=100),"5m":dict(bar(),close=115)}
+        for q in [(999,T-12),(0,T),(float("nan"),T),None]:
+            self.assertIn("5분봉 종가 115원",engine.price_line(ENTRY,bar_data,lambda:q))
+
+    @patch.object(feed.time,"sleep")
+    def test_kr_us_times(self,sleep):
+        from datetime import timedelta
+        api=Mock(kis_base="https://example.invalid")
+        api.get_token.return_value="token"
+        kr=NOW.replace(hour=1)
+        session=(kr-timedelta(hours=1),kr+timedelta(hours=3))
+        api.http.get.return_value.json.return_value={"rt_cd":"0","output":[
+            {"stck_cntg_hour":"100101","stck_prpr":"77000"},
+            {"stck_cntg_hour":"100158","stck_prpr":"77700"}]}
+        self.assertEqual(feed.latest_quote(api,"kr","005930",session,kr),(77700,int(kr.timestamp())-2))
+        yf=Mock()
+        yf.Ticker.return_value.history.return_value.empty=False
+        us=NOW.replace(hour=16)
+        session=(us-timedelta(hours=1),us+timedelta(hours=3))
+        with patch.dict(sys.modules,yfinance=yf):
+            for stamp in [pd.Timestamp(us),int(us.timestamp())]:
+                yf.Ticker.return_value.get_history_metadata.return_value={
+                    "regularMarketPrice":125.25,"regularMarketTime":stamp}
+                self.assertEqual(feed.latest_quote(api,"us","QQQ",session,us),(125.25,int(us.timestamp())))
+
+    def test_weighted_why_uses_reference_not_previous_scan(self):
+        send=Mock(return_value=True)
+        entry=dict(ENTRY,weights=[0,0,0,25,75,0,0])
+        def parts(t,day,hour,drop=False):
+            return {"day":dict(bar(day,t,change=-8 if drop else 0),factors=[0,0,0,day-50]),
+                    "hour":dict(bar(hour,t),factors=[hour-50,0,0,0,0,0])}
+        old,_=engine.advance(entry,parts(T,60,40),{},T,send)
+        old,_=engine.advance(entry,parts(T+85500,39,59),old,T+85500,send)
+        old=json.loads(json.dumps(old))
+        state,_=engine.advance(entry,parts(T+86400,40,60,True),old,T+86400,send)
+        text=send.call_args.args[0]
+        for phrase in ("55 → 45점","▼10","12/29 19:02 대비","일봉 -15.0점 · 60일선 기울기 점수↓",
+                       "1시간봉 +5.0점 · 이평선 대비 종가 점수↑"):
+            self.assertIn(phrase,text)
+        self.assertEqual(state["delta"],-10)
+        old.pop("breakdowns")
+        engine.advance(entry,parts(T+86400,40,60,True),old,T+86400,send)
+        self.assertIn("세부 이력이 없어요",send.call_args.args[0])
+
+    def test_weights_renormalize_and_new_unit_is_not_a_fake_drop(self):
+        w=[0,0,0,25,75,0,0]
+        before=engine.breakdown({"day":bar(80)})
+        after=engine.breakdown({"day":bar(80),"hour":bar(20)})
+        self.assertEqual(engine.explain_delta(before,after,w,-15),["• 1시간봉 -15.0점 · 새로 반영"])
+        s={}
+        for i in range(260):
+            t=T+i*900
+            s,_=engine.advance(ENTRY,{"hour":bar(50,t)},s,t,Mock())
+        self.assertEqual(len(s["breakdowns"]),97)
+        self.assertGreater(len(s["history"]),len(s["breakdowns"]))
